@@ -4,6 +4,7 @@ import toast from "react-hot-toast";
 import axios from "axios";
 import { api } from "@/lib/api";
 import { useI18n } from "@/lib/i18n";
+import { fehlerText } from "@/lib/fehlerText";
 import { APP_VERSION } from "@/lib/version";
 
 const INPUT = "w-full bg-gray-900 border border-gray-700 rounded px-3 py-2 text-white text-sm focus:outline-none focus:border-blue-500";
@@ -28,6 +29,25 @@ export default function LoginPage() {
     } catch (err) {
       if (axios.isAxiosError(err) && err.response?.status === 401) {
         toast.error(t.login_failed);
+      } else if (axios.isAxiosError(err) && err.response?.status === 422) {
+        // #131: Ablehnung durch das Schema (Passwort über 4096 Bytes, unzulässige
+        // Zeichen). Vorher stand hier „Server nicht erreichbar“, obwohl er antwortete.
+        // Kein Server-Text am Login (textDurchreichen: false): Die Seite zeigt nur
+        // feste Texte, was sie preisgibt, hängt nicht am Wortlaut des Backends.
+        toast.error(
+          fehlerText(err, {
+            fallback: t.login_invalid,
+            ungueltig: t.login_invalid,
+            felder: { password: t.login_pw_invalid, username: t.login_username_invalid },
+            textDurchreichen: false,
+          }),
+        );
+      } else if (axios.isAxiosError(err) && err.response) {
+        // Der Server hat geantwortet, und der Browser darf die Antwort lesen (z. B.
+        // 429 oder ein 5xx aus einer HTTPException) — also nicht „nicht erreichbar“
+        // (#131). GRENZE: Ein unbehandelter 500 kommt ohne CORS-Kopf an; der Browser
+        // verwirft ihn, axios sieht keine Antwort, und es bleibt beim Text unten.
+        toast.error(t.login_server_error);
       } else {
         toast.error(t.login_error);
       }
