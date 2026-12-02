@@ -24,7 +24,9 @@ services:
   api:
     build: ./backend
     ports:
-      - "3020:8000"
+      # Nur lokal: Der Teststand trägt echte Daten, Login und Schlüssel stehen
+      # öffentlich in dieser Datei. Ohne 127.0.0.1 war er im ganzen Heimnetz offen.
+      - "127.0.0.1:3020:8000"
     environment:
       - DATABASE_URL=postgresql://pokecollect:pokecollect@db:5432/pokecollect
       - JWT_SECRET=teststand-secret
@@ -52,7 +54,7 @@ services:
       args:
         NEXT_PUBLIC_API_URL: http://localhost:3020
     ports:
-      - "3021:3000"
+      - "127.0.0.1:3021:3000"   # nur lokal, siehe api
     # #98 Panel-Nacharbeit: HARTE Obergrenze für den next/image-Cache.
     # Next 14 räumte diesen Cache NIE auf — kein LRU, keine Größengrenze,
     # nur eine Max-Age im Dateinamen (31536000 = ein Jahr). Next 15 hat eine
