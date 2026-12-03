@@ -157,7 +157,7 @@ def loads_tolerant(text: Any) -> Any:
         s = re.sub(r"\s*```$", "", s).strip()
     try:
         return json.loads(s)
-    except (ValueError, TypeError):
+    except (ValueError, TypeError, RecursionError):  # #138: tief verschachtelt
         pass
     # Fallback: das erste vollständige Array/Objekt aus umgebendem Text schneiden.
     for open_c, close_c in (("[", "]"), ("{", "}")):
@@ -165,7 +165,7 @@ def loads_tolerant(text: Any) -> Any:
         if 0 <= i < j:
             try:
                 return json.loads(s[i:j + 1])
-            except (ValueError, TypeError):
+            except (ValueError, TypeError, RecursionError):
                 continue
     return None
 
@@ -304,7 +304,8 @@ def _bbox(item: dict) -> Optional[list[float]]:
         w, h = (xmax - xmin) / scale, (ymax - ymin) / scale
         if w <= 0 or h <= 0:
             return None
-        return [x, y, w, h]
+        # #138: vier endliche Werte können in der Differenz überlaufen (1e308 − (−1e308)).
+        return _endliche_zahlen([x, y, w, h])
 
     raw = item.get("bbox")
     if isinstance(raw, (list, tuple)) and len(raw) == 4:

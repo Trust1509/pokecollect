@@ -32,7 +32,7 @@ from app.services.scan import crop_hints, gemini, model_catalog, ocr, vlm
 from app.services.scan.rate_window import gemini_rate
 from app.services.scan.resolver import resolve_one, resolve_reads
 from app.services.tcgdex import is_allowed_image_url
-from app.services.zahlen import einstellung_als_zahl
+from app.services.zahlen import INT4_MAX, einstellung_als_zahl
 
 log = logging.getLogger(__name__)
 router = APIRouter(prefix="/scan", tags=["scan"])
@@ -131,9 +131,11 @@ def _record_usage(db: Session, total_tokens: int) -> None:
         row = db.get(GeminiUsage, day)
         if row:
             row.requests = (row.requests or 0) + 1
-            row.tokens = (row.tokens or 0) + int(total_tokens or 0)
+            # #138: Tagessumme bei int4 deckeln — sonst scheitert jedes weitere Buchen
+            # still (Rollback auch der requests), und das Tageslimit greift nicht mehr.
+            row.tokens = min(INT4_MAX, (row.tokens or 0) + vlm.token_zahl(total_tokens))
         else:
-            db.add(GeminiUsage(day=day, requests=1, tokens=int(total_tokens or 0)))
+            db.add(GeminiUsage(day=day, requests=1, tokens=vlm.token_zahl(total_tokens)))
         db.commit()
     except Exception as exc:  # Nutzung tracken darf den Scan nie stören
         db.rollback()

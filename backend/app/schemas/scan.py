@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Literal, Optional
 
-from pydantic import BaseModel, field_validator
+from pydantic import BaseModel, ConfigDict, field_validator
 
 from app.schemas._grenzen import PgNichtNegativ  # #117
 from app.schemas._validators import reject_control_chars
@@ -14,11 +14,16 @@ ScanMode = Literal["single", "multi", "binder"]
 
 class ScanRawRead(BaseModel):
     """Rohe Erkennung (vor TCGdex-Auflösung)."""
+    # #138: keine inf/nan — über POST /scan/resolve kämen sie sonst vom Client
+    # (NaN-Konfidenz wurde in der Auflösung zu voller Sicherheit 1.0), und als
+    # „Infinity" ist die Antwort kein gültiges JSON. Die Leser aus Modell-JSON
+    # (scan/vlm.py) verwerfen solche Werte schon vorher.
+    model_config = ConfigDict(allow_inf_nan=False)
     name: Optional[str] = None
     set_code: Optional[str] = None      # aufgedrucktes Kürzel, z.B. "PAF"
     number: Optional[str] = None        # aufgedruckte Nummer, z.B. "007/091"
     language: Optional[str] = None       # DE/EN/CN/JP …
-    position: Optional[int] = None       # Slot-Index bei Binder-Scan (0-basiert)
+    position: Optional[PgNichtNegativ] = None  # Slot-Index bei Binder-Scan (0-basiert); #138: 0..int4
     confidence: Optional[float] = None   # Roh-Sicherheit der Engine (0..1)
     bbox: Optional[list[float]] = None   # [x,y,w,h] als Anteil 0..1 des Bildes
     quad: Optional[list[list[float]]] = None  # 4 Eckpunkte [[x,y]…] (0..1) TL,TR,BR,BL

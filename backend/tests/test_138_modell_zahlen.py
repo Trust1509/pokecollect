@@ -116,3 +116,86 @@ def test_vlm_ganze_antwort_mit_unendlichen_werten_liefert_lesung():
     res = vlm.classify(FakeResp(200, body))
     assert res.reads and res.reads[0].name == "Pikachu"
     assert res.tokens == 0
+
+
+# ── Nacharbeit 1 (Panel-Funde) ───────────────────────────────────────────────
+
+
+def test_unlesbare_position_wird_reihenfolge_auch_ab_index_1():
+    # Mutationen „Rückfall auf 0" und „Position 0 verwerfen" blieben an Index 0
+    # unsichtbar (Blindprüfer) — hier steht die kaputte Lesung an zweiter Stelle.
+    reads = vlm.reads_from_json([{"name": "A", "position": 0}, {"name": "B", "position": UNENDLICH},
+                                 {"name": "C", "position": INT4_MAX}])
+    assert [r.position for r in reads] == [0, 1, INT4_MAX]
+
+
+def test_box_2d_mit_ueberlauf_in_der_differenz_wird_none():
+    # Vier endliche Werte, aber xmax − xmin läuft über (Blind- und Fremdprüfer).
+    assert _lesung(box_2d=[-1.7e308, -1.7e308, 1.7e308, 1.7e308]).bbox is None
+
+
+@pytest.mark.parametrize("usage", ["abc", 5, [1, 2]])
+def test_vlm_usage_kein_objekt_tokens_0(usage):
+    body = {"choices": [{"message": {"content": '[{"name": "Pikachu"}]'}}], "usage": usage}
+    assert vlm.classify(FakeResp(200, body)).tokens == 0
+
+
+@pytest.mark.parametrize("meta", ["abc", 5, [1, 2]])
+def test_gemini_usage_kein_objekt_tokens_0(meta):
+    body = {"candidates": [{"content": {"parts": [{"text": '[{"name": "Pikachu"}]'}]}}], "usageMetadata": meta}
+    assert gemini._klassifiziere(FakeResp(200, body)).tokens == 0
+
+
+def test_tief_verschachtelter_modelltext_wirft_nicht():
+    assert vlm.loads_tolerant("[" * 100_000 + "]" * 100_000) is None
+    body = {"choices": [{"message": {"content": "[" * 100_000 + "]" * 100_000}}], "usage": {"total_tokens": 9}}
+    res = vlm.classify(FakeResp(200, body))
+    assert res.reads is None and res.tokens == 9
+
+
+class _KeinJson(FakeResp):
+    def json(self):
+        raise ValueError("kein JSON")
+
+
+def test_gemini_200_ohne_json_zaehlt_gegen_das_limit():
+    # Der Aufruf fand statt; vorher tokens=None → gar nicht gebucht (Fremdprüfer).
+    res = gemini._klassifiziere(_KeinJson(200))
+    assert res.reads is None and res.tokens == 0 and res.fehler_art is None
+
+
+def test_tagessumme_der_tokens_bleibt_unter_int4_und_zaehlt_weiter(client, monkeypatch):
+    # Gemessen vom Blindprüfer auf PostgreSQL: nach einer Antwort mit INT4_MAX
+    # Tokens scheiterte jedes weitere Buchen still, requests blieb stehen, das
+    # Tageslimit griff nicht mehr.
+    import app.api.v1.scan as scan_api
+    from app.database import SessionLocal
+    from app.models.gemini_usage import GeminiUsage
+
+    tag = "2099-01-38"  # erfundener Tag, kollidiert mit keinem echten
+    monkeypatch.setattr(scan_api, "_today_utc", lambda: tag)
+    db = SessionLocal()
+    try:
+        for t in (INT4_MAX, 500, 1, RIESIG):
+            scan_api._record_usage(db, t)
+        db.expire_all()
+        row = db.get(GeminiUsage, tag)
+        assert row.requests == 4, "Anfragen wurden nicht alle gezählt"
+        assert row.tokens == INT4_MAX
+    finally:
+        row = db.get(GeminiUsage, tag)
+        if row is not None:
+            db.delete(row)
+            db.commit()
+        db.close()
+
+
+@pytest.mark.parametrize("roh", [b'{"name": "Pikachu", "position": Infinity}',
+                                 b'{"name": "Pikachu", "confidence": NaN}',
+                                 b'{"name": "Pikachu", "bbox": [0, 0, 1, Infinity]}',
+                                 b'{"name": "Pikachu", "position": -5}'])
+def test_scan_resolve_lehnt_unendlich_nan_und_negativ_mit_422_ab(client, roh):
+    # Über /scan/resolve kommt dieselbe Struktur vom Client. Vorher: NaN-Konfidenz
+    # wurde zu voller Sicherheit 1.0, Infinity sollte einen 500 auslösen (Blindprüfer).
+    r = client.post("/api/v1/scan/resolve", content=roh, headers={"Content-Type": "application/json"})
+    assert r.status_code == 422, r.text
