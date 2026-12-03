@@ -61,13 +61,17 @@ _RESTORE_REST = re.compile(r"^\.restore-(neu|alt)-[0-9a-f]{32}$")
 # BadZipFile (Prüfsumme), zlib.error (DEFLATE), LZMAError (LZMA), OSError
 # (BZIP2 „Invalid data stream"), EOFError (abgeschnitten), RuntimeError
 # (verschlüsselt, zipfile verlangt ein Passwort), NotImplementedError
-# (unbekannte Kompression). Gefangen NUR um zf.open und src.read — ein
+# (unbekannte Kompression), UnicodeDecodeError (UTF-8-Flag im LOKALEN Kopf mit
+# ungültigem Namen, aus zf.open; #136). Gefangen NUR um zf.open und src.read — ein
 # OSError beim Schreiben ist ein Serverproblem und bleibt ungefangen.
 _ZIP_LESEFEHLER = (
     zipfile.BadZipFile, zlib.error, lzma.LZMAError, OSError, EOFError, RuntimeError, NotImplementedError,
+    UnicodeDecodeError,
 )
 # Längster Name eines Pfadteils auf ext4/ZFS/btrfs (NAME_MAX), in Bytes.
 _NAME_MAX_BYTES = 255
+# Längster ganzer Pfad unter Linux (PATH_MAX, einschließlich Nullbyte), in Bytes (#136).
+_PATH_MAX_BYTES = 4096
 # data.json geht in den Speicher (#129 NA2): dieselbe Grenze wie der Upload,
 # aber für die ENTPACKTE Größe — eigener Name, damit sie getrennt prüfbar ist.
 _DATA_JSON_MAX_BYTES = RESTORE_MAX_BYTES
@@ -277,11 +281,23 @@ def _sequenzen_nachziehen(conn) -> None:
 
     ACHTUNG (#129, im eigenen Test gemessen): `setval` ist NICHT transaktional.
     Rollt die Restore-Transaktion NACH diesem Schritt zurück (Bildtausch oder
-    Commit scheitert), stehen die Sequenzen auf dem Stand des Backups, die
-    Tabellen wieder auf dem alten — der nächste INSERT kollidiert. Der Restore
-    ruft diese Funktion deshalb nach jedem Rückrollen erneut auf
-    (`_sequenzen_reparieren`).
+    Commit scheitert) — oder scheitert ein späteres `setval` dieser Schleife —,
+    stünden die Sequenzen auf dem Stand des Backups, die Tabellen wieder auf
+    dem alten. Der Restore merkt sich deshalb vorher den genauen Stand
+    (`_sequenzen_merken`) und setzt ihn nach jedem Rückrollen zurück
+    (`_sequenzen_zuruecksetzen`, #136).
     """
+    for seq, tabelle, spalte in _serielle_sequenzen(conn):
+        # Tabellen-/Spaltennamen stammen aus den eigenen Models (kein User-Input).
+        conn.execute(text(
+            f"SELECT setval('{seq}', COALESCE((SELECT MAX({spalte}) FROM {tabelle}), 1), "
+            f"(SELECT MAX({spalte}) FROM {tabelle}) IS NOT NULL)"
+        ))
+
+
+def _serielle_sequenzen(conn) -> list[tuple[str, str, str]]:
+    """(Sequenz, Tabelle, Spalte) je Tabelle mit einspaltigem Integer-Schlüssel und Sequenz."""
+    ergebnis = []
     for table in Base.metadata.sorted_tables:
         pk_cols = list(table.primary_key.columns)
         if len(pk_cols) != 1 or not isinstance(pk_cols[0].type, Integer):
@@ -292,20 +308,41 @@ def _sequenzen_nachziehen(conn) -> None:
             {"t": table.name, "c": col.name},
         ).scalar()
         if seq:
-            # Tabellen-/Spaltennamen stammen aus den eigenen Models (kein User-Input).
-            conn.execute(text(
-                f"SELECT setval('{seq}', COALESCE((SELECT MAX({col.name}) FROM {table.name}), 1), "
-                f"(SELECT MAX({col.name}) FROM {table.name}) IS NOT NULL)"
-            ))
+            ergebnis.append((seq, table.name, col.name))
+    return ergebnis
 
 
-def _sequenzen_reparieren() -> None:
-    """Nach einem zurückgerollten Restore: Sequenzen wieder an den ALTEN Tabellenstand (#129)."""
+def _sequenzen_merken() -> dict[str, tuple[str, str, int, bool]]:
+    """Genauer Stand jeder Sequenz VOR dem Restore: Sequenz → (Tabelle, Spalte, last_value, is_called)."""
+    stand: dict[str, tuple[str, str, int, bool]] = {}
+    with engine.connect() as conn:
+        for seq, tabelle, spalte in _serielle_sequenzen(conn):
+            letzter, gerufen = conn.execute(text(f"SELECT last_value, is_called FROM {seq}")).one()
+            stand[seq] = (tabelle, spalte, int(letzter), bool(gerufen))
+    return stand
+
+
+def _sequenzen_zuruecksetzen(stand: dict[str, tuple[str, str, int, bool]]) -> None:
+    """
+    Nach einem zurückgerollten Restore: jede Sequenz GENAU auf ihren Stand von
+    vorher (#136) — nicht auf MAX(id), das hätte eine Sequenz, die über MAX
+    stand (gelöschte neueste Karte), zurückgedreht und IDs wiederverwendet.
+    Nie unter MAX(id): Hat in der Zwischenzeit doch jemand eingefügt, gewinnt
+    MAX. Ein Fehler hier wird geloggt; der ursprüngliche soll durchkommen.
+    """
     try:
         with engine.begin() as conn:
-            _sequenzen_nachziehen(conn)
-    except Exception:  # noqa: BLE001 — der ursprüngliche Fehler soll durchkommen, nicht dieser
-        logger.error("Restore: Sequenzen ließen sich nach dem Rückrollen nicht nachziehen", exc_info=True)
+            for seq, (tabelle, spalte, letzter, gerufen) in stand.items():
+                hoechste = conn.execute(text(f"SELECT MAX({spalte}) FROM {tabelle}")).scalar()
+                # Nächster Wert wäre letzter+1 (gerufen) bzw. letzter (nicht gerufen);
+                # er muss über MAX(id) liegen.
+                naechster = letzter + 1 if gerufen else letzter
+                if hoechste is not None and naechster <= hoechste:
+                    letzter, gerufen = int(hoechste), True
+                conn.execute(text("SELECT setval(CAST(:s AS regclass), :v, :c)"),
+                             {"s": seq, "v": letzter, "c": gerufen})
+    except Exception:  # noqa: BLE001
+        logger.error("Restore: Sequenzen ließen sich nach dem Rückrollen nicht zurücksetzen", exc_info=True)
 
 
 def _lese_eintrag(zf: zipfile.ZipFile, info: zipfile.ZipInfo, ziel=None) -> bytes | None:
@@ -357,6 +394,12 @@ def _bild_eintraege(zf: zipfile.ZipFile) -> list[tuple[zipfile.ZipInfo, tuple[st
             raise HTTPException(status_code=400, detail=f"Unsicherer Pfad im ZIP: {name}")
         if any(len(t.encode("utf-8", "surrogateescape")) > _NAME_MAX_BYTES for t in teile):
             raise HTTPException(status_code=400, detail=f"Name im ZIP zu lang (höchstens {_NAME_MAX_BYTES} Bytes je Teil): {name[:80]}…")
+        if _RESTORE_REST.match(teile[0]):
+            # #136: Ein Backup, das entstand, während ein Rest eines abgestürzten
+            # Restore lag, enthält ihn. Unverändert eingespielt, verweigerte danach
+            # JEDES Restore mit 409. Ohne den Punkt vorn bleiben die Bilder erhalten
+            # und sichtbar („restore-alt-…"), blockieren aber nichts.
+            teile = (teile[0][1:],) + teile[1:]
         eintraege.append((info, teile))
     dateien = {teile for _, teile in eintraege}
     ordner = {teile[:i] for _, teile in eintraege for i in range(1, len(teile))}
@@ -373,6 +416,14 @@ def _bilder_bereitstellen(zf: zipfile.ZipFile, eintraege, zwischen: Path) -> int
     Eintrag lesbar war, wird irgendetwas Bestehendes angefasst. Bei einem Fehler
     räumt der Aufrufer den Zwischenordner ab.
     """
+    # #136: Jeder Teil darf NAME_MAX haben und der ganze Pfad trotzdem über
+    # PATH_MAX liegen (viele tiefe Ordner) → sonst ENAMETOOLONG (500) mitten im
+    # Schreiben. Vorab für alle Einträge prüfen — gemessen am echten Zielpfad,
+    # denn der Zwischenordner im Bildordner gehört mit zur Länge. Der längste
+    # Pfad wird nach dem Tausch kürzer, also ist diese Prüfung die strengere.
+    for info, teile in eintraege:
+        if len(os.fsencode(zwischen.joinpath(*teile))) >= _PATH_MAX_BYTES:
+            raise HTTPException(status_code=400, detail=f"Pfad im ZIP zu lang: {info.filename[:80]}…")
     for info, teile in eintraege:
         ziel = zwischen.joinpath(*teile)
         ziel.parent.mkdir(parents=True, exist_ok=True)
@@ -408,12 +459,8 @@ class _Tausch:
         self.images_dir, self.zwischen, self.alt = images_dir, zwischen, alt
         self.nach_alt: list[str] = []
         self.nach_oben: list[str] = []
-        # Erst ab hier hat die Transaktion setval ausgeführt (es läuft direkt
-        # vor vor_commit) — nur dann brauchen die Sequenzen eine Reparatur.
-        self.begonnen = False
 
     def tauschen(self) -> None:
-        self.begonnen = True
         self.alt.mkdir()
         for kind in sorted(self.images_dir.iterdir()):
             if kind.name in (self.zwischen.name, self.alt.name):
@@ -601,16 +648,25 @@ async def restore(file: UploadFile = File(...), confirm: str = Form("")):
             token = uuid.uuid4().hex
             zwischen = images_dir / f"{_RESTORE_PRAEFIX}neu-{token}"
             tausch = _Tausch(images_dir, zwischen, images_dir / f"{_RESTORE_PRAEFIX}alt-{token}")
+            # #136: genauer Stand der Sequenzen, bevor irgendetwas sie anfasst.
+            sequenzen_vorher = _sequenzen_merken()
+            tabellen_begonnen = False
             zwischen.mkdir()
             try:
                 images = _bilder_bereitstellen(zf, eintraege, zwischen)
+                tabellen_begonnen = True
                 counts = _tabellen_einspielen(payload, vor_commit=tausch.tauschen)
             except BaseException as exc:
                 zurueck = tausch.zuruecknehmen()
                 if zurueck:
                     shutil.rmtree(zwischen, ignore_errors=True)
-                if tausch.begonnen:
-                    _sequenzen_reparieren()
+                    if zwischen.exists():
+                        logger.error("Restore: Zwischenordner %s ließ sich nicht entfernen — "
+                                     "weitere Restores verweigern, bis er weg ist.", zwischen)
+                if tabellen_begonnen:
+                    # setval ist nicht transaktional: auch ein Fehler MITTEN in der
+                    # setval-Schleife ließe sonst verstellte Sequenzen zurück (#136).
+                    _sequenzen_zuruecksetzen(sequenzen_vorher)
                 if not zurueck:
                     # Die ursprüngliche Antwort sagte womöglich „Es wurde nichts
                     # geändert" — das stimmt dann nicht mehr. Ehrlich melden; die
@@ -634,7 +690,14 @@ async def restore(file: UploadFile = File(...), confirm: str = Form("")):
     # Neustart (Panel-Fund v1.8.0). Lokaler Import: main importiert die Router,
     # ein Top-Level-Import wäre zirkulär.
     from app.main import _run_light_migrations
-    _run_light_migrations()
+    hinweis = None
+    try:
+        _run_light_migrations()
+    except Exception:  # noqa: BLE001 — #136: der Restore IST durch; kein 500 dafür
+        logger.error("Restore eingespielt, aber die Light-Migrations scheiterten — sie laufen beim "
+                     "nächsten Neustart erneut.", exc_info=True)
+        hinweis = ("Backup eingespielt, aber die Anpassung an die aktuelle Version ist gescheitert. "
+                   "Bitte die App neu starten; Einzelheiten stehen im Log.")
 
     logger.info("Restore eingespielt: %s Tabellen, %d Bilder (Backup-App-Version %s)",
                 len(counts), images, payload.get("app_version"))
@@ -643,4 +706,5 @@ async def restore(file: UploadFile = File(...), confirm: str = Form("")):
         "backup_app_version": payload.get("app_version"),
         "restored": counts,
         "images": images,
+        "hinweis": hinweis,
     }

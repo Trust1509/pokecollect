@@ -411,6 +411,8 @@ def test_zuruecknehmen_scheitert_ehrliche_500_und_reste_bleiben(client, stand, m
         assert "von Hand" in r.json()["detail"]
         assert "nichts geändert" not in r.json()["detail"]
         assert any(n.startswith(".restore-alt-") for n in reste), reste
+        # #136: auch der Zwischenordner (neue Bilder) bleibt — so sagt es die 500-Meldung.
+        assert any(n.startswith(".restore-neu-") for n in reste), reste
         alt = _bilder() / next(n for n in reste if n.startswith(".restore-alt-"))
         assert (alt / BILD_B).read_bytes() == INHALT_B, "alter Bestand nicht im Alt-Ordner erhalten"
         assert client.get(f"/api/v1/cards/{stand['karte_b']}").status_code == 200, "Datenbank nicht zurückgerollt"
@@ -556,3 +558,145 @@ def test_reste_eines_abgestuerzten_restore_verweigern_und_kommen_ins_backup(clie
         import shutil
 
         shutil.rmtree(rest, ignore_errors=True)
+
+
+# ── #136: Restfunde ──────────────────────────────────────────────────────────
+
+
+def _naechste_karten_id_nach_loeschen(client) -> int:
+    """Karte anlegen und löschen: die Sequenz steht danach ÜBER MAX(id)."""
+    r = client.post("/api/v1/cards", json={"kartenname": "Geloescht-136", "besessen": True})
+    kid = r.json()["id"]
+    assert client.delete(f"/api/v1/cards/{kid}").status_code == 204
+    return kid
+
+
+def _neue_karte_id(client) -> int:
+    r = client.post("/api/v1/cards", json={"kartenname": "Nach-136"})
+    assert r.status_code == 201, r.text
+    return r.json()["id"]
+
+
+def test_fehler_nach_setval_setzt_sequenzen_genau_zurueck(client, stand, monkeypatch):
+    # Vorher: Reparatur auf MAX(id) — eine Sequenz über MAX (gelöschte neueste
+    # Karte) wurde zurückgedreht, IDs wiederverwendet; und ein Fehler MITTEN in
+    # der setval-Schleife wurde gar nicht repariert. Jetzt: genauer Stand von vorher.
+    import app.api.v1.data as data_api
+
+    geloescht = _naechste_karten_id_nach_loeschen(client)
+    echt = data_api._sequenzen_nachziehen
+
+    def setval_dann_fehler(conn):
+        echt(conn)  # alle Sequenzen stehen jetzt auf dem Backup-Stand …
+        raise ValueError("simuliert: Fehler nach setval")  # … dann scheitert der Rest
+
+    monkeypatch.setattr(data_api, "_sequenzen_nachziehen", setval_dann_fehler)
+    r = _restore(client, stand["zip_a"])
+    monkeypatch.setattr(data_api, "_sequenzen_nachziehen", echt)
+    assert r.status_code == 400, r.text
+    _stand_b_unveraendert(client, stand["karte_b"])
+    neu = _neue_karte_id(client)
+    assert neu > geloescht, f"Sequenz zurückgedreht: neue id {neu}, gelöschte {geloescht}"
+
+
+def _lokalen_kopf_utf8_kaputt(zip_bytes: bytes, name: str) -> bytes:
+    """Im LOKALEN Kopf von `name` das UTF-8-Flag setzen und ein Byte des Namens ungültig machen."""
+    info = zipfile.ZipFile(io.BytesIO(zip_bytes)).getinfo(name)
+    roh = bytearray(zip_bytes)
+    o = info.header_offset
+    assert roh[o:o + 4] == b"PK\x03\x04"
+    flags = int.from_bytes(roh[o + 6:o + 8], "little") | 0x800
+    roh[o + 6:o + 8] = flags.to_bytes(2, "little")
+    roh[o + 30 + len("images/")] = 0xFF  # erstes Zeichen nach „images/"
+    return bytes(roh)
+
+
+def test_lokaler_utf8_kopf_ungueltig_gibt_400(client, stand):
+    name = "images/u136.jpg"
+    zip_bytes = _lokalen_kopf_utf8_kaputt(_umbauen(stand["zip_a"], extra=[(name, b"\xff\xd8x")]), name)
+    r = _restore(client, zip_bytes)
+    assert r.status_code == 400, r.text
+    _stand_b_unveraendert(client, stand["karte_b"])
+
+
+def test_gesamtpfad_ueber_path_max_gibt_400(client, stand):
+    # Jeder Teil unter NAME_MAX, der ganze Pfad über PATH_MAX (vorher ENAMETOOLONG → 500).
+    tief = "/".join(["d" * 200] * 21)  # 21 × 201 Bytes ≈ 4,2 KB
+    r = _restore(client, _umbauen(stand["zip_a"], extra=[(f"images/{tief}/x.jpg", b"x")]))
+    assert r.status_code == 400, r.text
+    _stand_b_unveraendert(client, stand["karte_b"])
+
+
+def test_rest_im_backup_wird_umbenannt_und_blockiert_nicht(client, stand):
+    import shutil
+
+    rest = ".restore-alt-" + "b" * 32
+    zip_bytes = _umbauen(stand["zip_a"], extra=[(f"images/{rest}/gerettet.jpg", INHALT_A)])
+    try:
+        r = _restore(client, zip_bytes)
+        assert r.status_code == 200, r.text
+        assert (_bilder() / rest[1:] / "gerettet.jpg").read_bytes() == INHALT_A, "Bild aus dem Rest verloren"
+        assert not (_bilder() / rest).exists(), "Rest wurde unverändert eingespielt"
+        r = _restore(client, stand["zip_a"])
+        assert r.status_code == 200, f"nächstes Restore blockiert: {r.text}"
+    finally:
+        shutil.rmtree(_bilder() / rest[1:], ignore_errors=True)
+        shutil.rmtree(_bilder() / rest, ignore_errors=True)
+
+
+def test_scheiternde_light_migrations_nach_gelungenem_restore_kein_500(client, stand, monkeypatch):
+    import app.main as main_mod
+
+    def scheitert():
+        raise RuntimeError("simuliert: Migration")
+
+    monkeypatch.setattr(main_mod, "_run_light_migrations", scheitert)
+    r = _restore(client, stand["zip_a"])
+    assert r.status_code == 200, r.text
+    assert r.json()["hinweis"] and "neu starten" in r.json()["hinweis"]
+    assert client.get(f"/api/v1/cards/{stand['karte_b']}").status_code == 404, "Restore wurde nicht eingespielt"
+
+
+def test_erfolgreiches_restore_ohne_hinweis(client, stand):
+    r = _restore(client, stand["zip_a"])
+    assert r.status_code == 200, r.text
+    assert r.json()["hinweis"] is None
+
+
+@pytest.mark.parametrize("feld, wert", [("wert_eur", 1e20), ("kartenname", {"ist": "ein Objekt"})],
+                         ids=["DataError-Wertebereich", "ProgrammingError-kein-Text"])
+def test_backup_wert_passt_nicht_zur_spalte_gibt_400(client, stand, feld, wert):
+    # Mutationsprobe #129 NA2: der Fang auf (IntegrityError,) verkürzt blieb grün —
+    # DataError und ProgrammingError aus dem Backup brauchen je einen Fall.
+    payload = _payload(stand["zip_a"])
+    payload["tables"]["pokemon_cards"][0][feld] = wert
+    r = _restore(client, _umbauen(stand["zip_a"], ersetze_data_json=json.dumps(payload).encode("utf-8")))
+    assert r.status_code == 400, r.text
+    _stand_b_unveraendert(client, stand["karte_b"])
+
+
+def test_aufraeumen_nach_dem_commit_scheitert_restore_bleibt_200(client, stand, monkeypatch, caplog):
+    # Mutationsprobe #129 NA2: ohne den Fang in _Tausch.abschliessen gäbe ein
+    # gelungener Restore 500. Der Alt-Ordner bleibt liegen (→ 409 bis zur Prüfung).
+    import shutil
+
+    import app.api.v1.data as data_api
+
+    echt = data_api.shutil.rmtree
+
+    def scheitert_am_alt_ordner(pfad, *a, **k):
+        if Path(pfad).name.startswith(".restore-alt-"):
+            raise OSError("simuliert: rmtree")
+        return echt(pfad, *a, **k)
+
+    monkeypatch.setattr(data_api.shutil, "rmtree", scheitert_am_alt_ordner)
+    with caplog.at_level("ERROR"):
+        r = _restore(client, stand["zip_a"])
+    monkeypatch.setattr(data_api.shutil, "rmtree", echt)
+    try:
+        assert r.status_code == 200, r.text
+        assert "Alt-Ordner" in caplog.text
+        assert any(n.startswith(".restore-alt-") for n in _zwischenordner())
+    finally:
+        for n in _zwischenordner():
+            shutil.rmtree(_bilder() / n, ignore_errors=True)
