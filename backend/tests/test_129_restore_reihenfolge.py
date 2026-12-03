@@ -280,7 +280,8 @@ def test_kaputter_datenstrom_lzma_bzip2_gibt_400(client, stand, art):
 
 
 def test_zu_langer_bildname_gibt_400(client, stand):
-    r = _restore(client, _umbauen(stand["zip_a"], extra=[("images/" + "n" * 256 + ".jpg", b"x")]))
+    # Genau 256 Bytes — eins über der Grenze (NA2: vorher 260, die Lücke 256–259 war offen).
+    r = _restore(client, _umbauen(stand["zip_a"], extra=[("images/" + "n" * 252 + ".jpg", b"x")]))
     assert r.status_code == 400, r.text
     _stand_b_unveraendert(client, stand["karte_b"])
 
@@ -327,39 +328,187 @@ def test_zu_wenig_platz_gibt_507(client, stand, monkeypatch):
 
     import app.api.v1.data as data_api
 
+    # Ein gut komprimierbares Bild: entpackt viel größer als gepackt. Frei ist
+    # genau ein Byte zu wenig für die ENTPACKTE Summe — so wird auch eine
+    # Rechnung mit compress_size, total oder used rot (Mutationsprobe NA2).
+    zip_bytes = _umbauen(stand["zip_a"], extra=[("images/gross_129.jpg", b"\xff\xd8" + b"0" * 200_000)])
+    bilder = [i for i in zipfile.ZipFile(io.BytesIO(zip_bytes)).infolist() if i.filename.startswith("images/")]
+    entpackt = sum(i.file_size for i in bilder)
+    assert entpackt > 10 * sum(i.compress_size for i in bilder)
     nutzung = collections.namedtuple("nutzung", "total used free")
-    monkeypatch.setattr(data_api.shutil, "disk_usage", lambda _p: nutzung(10, 10, 0))
-    r = _restore(client, stand["zip_a"])
+    monkeypatch.setattr(data_api.shutil, "disk_usage", lambda _p: nutzung(10**15, 10**15 - entpackt + 1, entpackt - 1))
+    r = _restore(client, zip_bytes)
     assert r.status_code == 507, r.text
     _stand_b_unveraendert(client, stand["karte_b"])
+    # Genau genug Platz → kein 507.
+    monkeypatch.setattr(data_api.shutil, "disk_usage", lambda _p: nutzung(10**15, 10**15 - entpackt, entpackt))
+    r = _restore(client, zip_bytes)
+    try:
+        assert r.status_code == 200, r.text
+    finally:
+        (_bilder() / "gross_129.jpg").unlink(missing_ok=True)
+
+
+def _bildordner_liste() -> list[str]:
+    return sorted(p.relative_to(_bilder()).as_posix() for p in _bilder().rglob("*"))
 
 
 def test_tausch_scheitert_mittendrin_alles_zurueck(client, stand, monkeypatch):
-    # Der zweite Teil des Tauschs (Zwischenordner → oben) scheitert, etwa an
-    # voller Platte. Erwartet: Bilder genau zurückgetauscht, Datenbank zurück-
-    # gerollt, keine Reste. Ein Server-Fehler bleibt ein Server-Fehler (500);
-    # der TestClient reicht ihn als Ausnahme durch.
+    # Der zweite Teil des Tauschs (Zwischenordner → oben) scheitert beim
+    # ZWEITEN rename, etwa an voller Platte — ein Bild, das nur im Backup
+    # steht, ist dann schon oben (NA2: sonst liefe die erste Hälfte des
+    # Zurücknehmens nie). Erwartet: Bildordner GENAU wie vorher (ganze Liste),
+    # Datenbank zurückgerollt, keine Reste. Ein Server-Fehler bleibt ein
+    # Server-Fehler (500); der TestClient reicht ihn als Ausnahme durch.
     import errno
     import pathlib
 
+    zip_bytes = _umbauen(stand["zip_a"], extra=[("images/aaa_nur_im_backup_129.jpg", INHALT_A)])
+    vorher = _bildordner_liste()
     original = pathlib.Path.rename
+    aus_zwischen = []
 
     def scheitert(self, ziel):
-        if self.parent.name.startswith(".restore-neu-"):
-            raise OSError(errno.ENOSPC, "simuliert: Platte voll")
+        if self.parent.name.startswith(".restore-neu-") and not Path(ziel).parent.name.startswith(".restore-"):
+            aus_zwischen.append(self.name)
+            if len(aus_zwischen) == 2:
+                raise OSError(errno.ENOSPC, "simuliert: Platte voll")
         return original(self, ziel)
 
     monkeypatch.setattr(pathlib.Path, "rename", scheitert)
     with pytest.raises(OSError, match="simuliert"):
-        _restore(client, stand["zip_a"])
+        _restore(client, zip_bytes)
     monkeypatch.setattr(pathlib.Path, "rename", original)
+    assert len(aus_zwischen) == 2, f"Simulation griff nicht wie gedacht: {aus_zwischen}"
+    assert _bildordner_liste() == vorher, "Bildordner nach dem Zurücknehmen nicht wie vorher"
+    _stand_b_unveraendert(client, stand["karte_b"])
+
+
+def test_zuruecknehmen_scheitert_ehrliche_500_und_reste_bleiben(client, stand, monkeypatch):
+    # Doppelfehler: der Tausch scheitert UND das Zurücktauschen auch. Dann darf
+    # die Antwort nicht „nichts geändert" sagen, und die Ordner mit den Bildern
+    # bleiben liegen (NA2).
+    import errno
+    import pathlib
+    import shutil
+
+    original = pathlib.Path.rename
+
+    def scheitert(self, ziel):
+        quelle, ziel_eltern = self.parent.name, Path(ziel).parent.name
+        if quelle.startswith(".restore-neu-") and not ziel_eltern.startswith(".restore-"):
+            raise OSError(errno.ENOSPC, "simuliert: Tausch")
+        if quelle.startswith(".restore-alt-"):
+            raise OSError(errno.EIO, "simuliert: Zurücktauschen")
+        return original(self, ziel)
+
+    monkeypatch.setattr(pathlib.Path, "rename", scheitert)
+    r = _restore(client, stand["zip_a"])
+    monkeypatch.setattr(pathlib.Path, "rename", original)
+    reste = _zwischenordner()
+    try:
+        assert r.status_code == 500, r.text
+        assert "von Hand" in r.json()["detail"]
+        assert "nichts geändert" not in r.json()["detail"]
+        assert any(n.startswith(".restore-alt-") for n in reste), reste
+        alt = _bilder() / next(n for n in reste if n.startswith(".restore-alt-"))
+        assert (alt / BILD_B).read_bytes() == INHALT_B, "alter Bestand nicht im Alt-Ordner erhalten"
+        assert client.get(f"/api/v1/cards/{stand['karte_b']}").status_code == 200, "Datenbank nicht zurückgerollt"
+    finally:
+        # Aufräumen wie ein Mensch: alten Bestand zurück, Reste weg.
+        for name in reste:
+            ordner = _bilder() / name
+            if name.startswith(".restore-alt-"):
+                for kind in ordner.iterdir():
+                    ziel = _bilder() / kind.name
+                    if not ziel.exists():
+                        kind.rename(ziel)
+            shutil.rmtree(ordner, ignore_errors=True)
+
+
+def test_fruehe_ablehnung_dreht_sequenzen_nicht_zurueck(client, stand):
+    # Die Reparatur der Sequenzen läuft nur, wenn setval gelaufen ist (NA2).
+    # Eine frühe Ablehnung darf eine Sequenz, die über MAX(id) steht, nicht
+    # zurückdrehen — sonst würden IDs gelöschter Karten wiederverwendet.
+    # besessen: Nicht-besessene Karten (Pokédex-Platzhalter) lassen sich nicht
+    # löschen — ein still gescheitertes Löschen ließ den Test auch gegen den
+    # Mutanten „immer reparieren" grün (Mutationsprobe NA2).
+    r = client.post("/api/v1/cards", json={"kartenname": "Geloescht-129", "besessen": True})
+    geloescht = r.json()["id"]
+    assert client.delete(f"/api/v1/cards/{geloescht}").status_code == 204
+    marker = b"MARKER-129-SEQ"
+    zip_bytes = _byte_kippen(
+        _umbauen(stand["zip_a"], extra=[("images/seq_129.jpg", b"\xff\xd8" + marker)], gespeichert=True), marker
+    )
+    assert _restore(client, zip_bytes).status_code == 400
+    r = client.post("/api/v1/cards", json={"kartenname": "Nach-Seq-129"})
+    try:
+        assert r.json()["id"] > geloescht, "Sequenz wurde zurückgedreht — ID einer gelöschten Karte wiederverwendet"
+    finally:
+        client.delete(f"/api/v1/cards/{r.json()['id']}")
+
+
+def _zentralkopf_aendern(zip_bytes: bytes, name: str, versatz: int, wert: bytes, namens_ersatz=None) -> bytes:
+    """Ein Feld im Zentralverzeichnis-Eintrag von `name` überschreiben (Versatz ab Signatur)."""
+    roh = bytearray(zip_bytes)
+    ziel = name.encode("utf-8")
+    idx = roh.rfind(ziel)
+    kopf = idx - 46
+    assert roh[kopf:kopf + 4] == b"PK\x01\x02", "Zentralkopf nicht gefunden"
+    roh[kopf + versatz:kopf + versatz + len(wert)] = wert
+    if namens_ersatz is not None:
+        roh[idx:idx + len(namens_ersatz)] = namens_ersatz
+    return bytes(roh)
+
+
+def test_zip_mit_unbekannter_version_gibt_400(client, stand):
+    # Versatz 6: „version needed to extract" — 9.9 kennt zipfile nicht und wirft
+    # im KONSTRUKTOR NotImplementedError (NA2, vom Blindprüfer gefunden).
+    zip_bytes = _zentralkopf_aendern(stand["zip_a"], "data.json", 6, (99).to_bytes(2, "little"))
+    r = _restore(client, zip_bytes)
+    assert r.status_code == 400, r.text
+    _stand_b_unveraendert(client, stand["karte_b"])
+
+
+def test_zip_mit_kaputtem_utf8_namen_gibt_400(client, stand):
+    # Versatz 8: Flags — Bit 11 sagt „Name ist UTF-8"; ein 0xFF im Namen ist kein
+    # UTF-8 → UnicodeDecodeError im Konstruktor (NA2).
+    name = "images/x_129.jpg"
+    zip_bytes = _umbauen(stand["zip_a"], extra=[(name, b"x")])
+    flags = zipfile.ZipFile(io.BytesIO(zip_bytes)).getinfo(name).flag_bits | 0x800
+    zip_bytes = _zentralkopf_aendern(zip_bytes, name, 8, flags.to_bytes(2, "little"), namens_ersatz=b"images/x\xff")
+    r = _restore(client, zip_bytes)
+    assert r.status_code == 400, r.text
+    _stand_b_unveraendert(client, stand["karte_b"])
+
+
+def test_data_json_ueber_der_grenze_wird_nicht_gelesen(client, stand, monkeypatch):
+    # data.json geht in den Speicher; ihre angegebene entpackte Größe ist nach
+    # oben begrenzt (NA2). Die Grenze für den Test klein setzen, statt 500 MB zu
+    # bauen; gelesen werden darf dann gar nichts.
+    import app.api.v1.data as data_api
+
+    gelesen = []
+    original = data_api._lese_eintrag
+    grenze = data_api._DATA_JSON_MAX_BYTES
+    monkeypatch.setattr(data_api, "_DATA_JSON_MAX_BYTES", 10)
+    monkeypatch.setattr(data_api, "_lese_eintrag", lambda zf, info, ziel=None: gelesen.append(info.filename) or original(zf, info, ziel))
+    r = _restore(client, stand["zip_a"])
+    monkeypatch.setattr(data_api, "_DATA_JSON_MAX_BYTES", grenze)
+    monkeypatch.setattr(data_api, "_lese_eintrag", original)
+    assert r.status_code == 400, r.text
+    assert "data.json" in r.json()["detail"]
+    assert "data.json" not in gelesen, "data.json wurde trotz Grenze gelesen"
     _stand_b_unveraendert(client, stand["karte_b"])
 
 
 def test_commit_scheitert_nach_dem_tausch_alles_zurueck(client, stand, monkeypatch):
-    # Der Tausch ist durch, dann scheitert der Commit. Erwartet: Datenbank
-    # unverändert, Bilder genau zurückgetauscht, keine Reste, 400 ohne Interna.
+    # Der Tausch ist durch, dann scheitert der Commit am Server (Verbindung
+    # verloren). Erwartet: Datenbank unverändert, Bilder genau zurückgetauscht,
+    # keine Reste — und KEIN 400 „Backup passt nicht" (NA2: ein Serverfehler
+    # bleibt ein Serverfehler, der TestClient reicht ihn als Ausnahme durch).
     import psycopg2
+    from sqlalchemy.exc import OperationalError
 
     from app.database import engine
 
@@ -375,10 +524,15 @@ def test_commit_scheitert_nach_dem_tausch_alles_zurueck(client, stand, monkeypat
             raise psycopg2.OperationalError("simuliert: Verbindung beim Commit verloren")
         return original(dbapi_connection)
 
+    vorher = _bildordner_liste()
     monkeypatch.setattr(engine.dialect, "do_commit", commit_scheitert)
-    r = _restore(client, stand["zip_a"])
-    monkeypatch.undo()
-    assert r.status_code == 400, r.text
+    with pytest.raises(OperationalError, match="simuliert"):
+        _restore(client, stand["zip_a"])
+    # Nur diesen Patch zurücknehmen — monkeypatch.undo() nähme auch den
+    # autouse-Netzschutz aus conftest.py zurück (NA2, Blindprüfer).
+    monkeypatch.setattr(engine.dialect, "do_commit", original)
+    assert gescheitert, "Commit-Simulation griff nicht"
+    assert _bildordner_liste() == vorher
     _stand_b_unveraendert(client, stand["karte_b"])
 
 

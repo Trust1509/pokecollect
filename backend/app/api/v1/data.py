@@ -31,7 +31,7 @@ from pathlib import Path, PurePosixPath
 from fastapi import APIRouter, File, Form, HTTPException, UploadFile
 from fastapi.responses import FileResponse, StreamingResponse
 from sqlalchemy import Integer, text
-from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.exc import DataError, DBAPIError, IntegrityError, ProgrammingError, StatementError
 from starlette.background import BackgroundTask
 
 from app.config import settings
@@ -68,6 +68,9 @@ _ZIP_LESEFEHLER = (
 )
 # Längster Name eines Pfadteils auf ext4/ZFS/btrfs (NAME_MAX), in Bytes.
 _NAME_MAX_BYTES = 255
+# data.json geht in den Speicher (#129 NA2): dieselbe Grenze wie der Upload,
+# aber für die ENTPACKTE Größe — eigener Name, damit sie getrennt prüfbar ist.
+_DATA_JSON_MAX_BYTES = RESTORE_MAX_BYTES
 
 
 # ── Hilfen ────────────────────────────────────────────────────────────────────
@@ -405,8 +408,12 @@ class _Tausch:
         self.images_dir, self.zwischen, self.alt = images_dir, zwischen, alt
         self.nach_alt: list[str] = []
         self.nach_oben: list[str] = []
+        # Erst ab hier hat die Transaktion setval ausgeführt (es läuft direkt
+        # vor vor_commit) — nur dann brauchen die Sequenzen eine Reparatur.
+        self.begonnen = False
 
     def tauschen(self) -> None:
+        self.begonnen = True
         self.alt.mkdir()
         for kind in sorted(self.images_dir.iterdir()):
             if kind.name in (self.zwischen.name, self.alt.name):
@@ -417,9 +424,10 @@ class _Tausch:
             kind.rename(self.images_dir / kind.name)
             self.nach_oben.append(kind.name)
 
-    def zuruecknehmen(self) -> None:
+    def zuruecknehmen(self) -> bool:
+        """True, wenn der Bildordner wieder im alten Stand ist (oder nie angefasst wurde)."""
         if not self.alt.exists():  # Tausch nie begonnen oder schon zurückgenommen
-            return
+            return True
         try:
             for name in reversed(self.nach_oben):
                 (self.images_dir / name).rename(self.zwischen / name)
@@ -434,10 +442,19 @@ class _Tausch:
                 "neuer in %s. Bitte von Hand prüfen; weitere Restores verweigern, solange die Ordner liegen.",
                 self.alt, self.zwischen, exc_info=True,
             )
+            return False
+        return True
 
     def abschliessen(self) -> None:
-        self.zwischen.rmdir()  # leer nach dem Tausch
-        shutil.rmtree(self.alt)
+        """Nach dem Commit: Der Restore IST gelungen — ein Fehler beim Aufräumen wird geloggt, nicht gemeldet."""
+        try:
+            self.zwischen.rmdir()  # leer nach dem Tausch
+            shutil.rmtree(self.alt)
+        except OSError:
+            logger.error(
+                "Restore eingespielt, aber der Alt-Ordner %s ließ sich nicht löschen — bitte von Hand entfernen; "
+                "bis dahin verweigern weitere Restores mit 409.", self.alt, exc_info=True,
+            )
 
 
 def _reste_pruefen(images_dir: Path) -> None:
@@ -473,19 +490,47 @@ def _platz_pruefen(images_dir: Path, eintraege) -> None:
         )
 
 
+def _ist_backup_fehler(exc: BaseException) -> bool:
+    """
+    Liegt ein Fehler beim Einspielen der Tabellen am Backup (→ 400) oder am
+    Server (→ 500)? (#129, Nacharbeit 2)
+
+    Am Backup: IntegrityError (Schlüssel), DataError (Wertebereich),
+    ProgrammingError (psycopg2 „can't adapt type" für Listen/Objekte als
+    Spaltenwert), ValueError (NUL im Text), und ein StatementError, den
+    SQLAlchemy selbst vor dem Treiber wirft (Typumwandlung). Alles andere aus
+    dem Treiber — OperationalError (Verbindung, Platte, Zeit), InternalError,
+    InterfaceError — liegt am Server. Achtung: DBAPIError ist eine
+    UNTERKLASSE von StatementError, deshalb die Reihenfolge der Prüfung.
+    """
+    if isinstance(exc, (IntegrityError, DataError, ProgrammingError)):
+        return True
+    if isinstance(exc, DBAPIError):
+        return False
+    return isinstance(exc, (StatementError, ValueError))
+
+
 def _tabellen_einspielen(payload: dict, vor_commit=None) -> dict[str, int]:
     """
-    `_restore_tables` mit sauberer Ablehnung (#129): Passt das Backup nicht zur
-    Datenbank (doppelte Schlüssel, Werte außerhalb des Spaltentyps, verletzte
-    Fremdschlüssel; NUL in einem Text — das wirft psycopg2 als ValueError, ohne
-    dass SQLAlchemy es verpackt, gemessen im Panel), rollt die Transaktion
-    zurück und die Antwort ist 400 — nicht 500 und ohne Datenbank-Interna; die
-    Einzelheit steht im Log. Ein Fehler aus `vor_commit` (Bildtausch, OSError)
-    wird NICHT umgedeutet.
+    `_restore_tables` mit sauberer Ablehnung (#129): Passt das BACKUP nicht zur
+    Datenbank (doppelte oder fehlende Schlüssel → IntegrityError, Werte außerhalb
+    des Spaltentyps → DataError, falscher Typ → StatementError; NUL in einem
+    Text — das wirft psycopg2 als ValueError, ohne dass SQLAlchemy es verpackt,
+    gemessen im Panel), rollt die Transaktion zurück und die Antwort ist 400 —
+    ohne Datenbank-Interna; die Einzelheit steht im Log.
+    Ein Fehler des SERVERS (OperationalError: Verbindung verloren, Platte der
+    Datenbank voll, Zeitüberschreitung) wird NICHT umgedeutet und bleibt 500 —
+    sonst hielte man ein gutes Backup für kaputt. Ebenso ein Fehler aus
+    `vor_commit` (Bildtausch, OSError).
+    GRENZE: Kam der Commit an und ging nur die Quittung verloren, steht die
+    Datenbank im Backup-Stand, der Fehlerzweig tauscht die Bilder aber zurück.
+    Unterscheiden lässt sich das von hier aus nicht; es bleibt ein 500 mit Log.
     """
     try:
         return _restore_tables(payload, vor_commit=vor_commit)
-    except (SQLAlchemyError, ValueError) as exc:
+    except (StatementError, ValueError) as exc:
+        if not _ist_backup_fehler(exc):
+            raise
         logger.warning("Restore: Tabellen ließen sich nicht einspielen: %s", getattr(exc, "orig", exc))
         raise HTTPException(
             status_code=400,
@@ -521,15 +566,25 @@ async def restore(file: UploadFile = File(...), confirm: str = Form("")):
 
         try:
             zf = zipfile.ZipFile(tmp.name)
-        except zipfile.BadZipFile:
-            raise HTTPException(status_code=400, detail="Datei ist kein gültiges ZIP")
+        except (zipfile.BadZipFile, NotImplementedError, UnicodeDecodeError, ValueError, EOFError):
+            # #129 NA2, gemessen vom Blindprüfer: Der Konstruktor wirft bei
+            # kaputtem Zentralverzeichnis auch NotImplementedError („zip file
+            # version") und UnicodeDecodeError (UTF-8-Flag, ungültiger Name).
+            raise HTTPException(status_code=400, detail="Datei ist kein gültiges ZIP") from None
         with zf:
             anzahl_data_json = zf.namelist().count("data.json")
             if anzahl_data_json == 0:
                 raise HTTPException(status_code=400, detail="ZIP enthält keine data.json — kein PokéCollect-Backup")
             if anzahl_data_json > 1:
                 raise HTTPException(status_code=400, detail="ZIP enthält data.json mehrfach — nicht eindeutig")
-            payload = _validate_payload(_lese_eintrag(zf, zf.getinfo("data.json")))
+            info_json = zf.getinfo("data.json")
+            # #129 NA2: data.json wird in den Speicher gelesen — Obergrenze wie
+            # der Upload selbst. Eine kleingerechnete Größe im Kopf hilft nicht:
+            # zipfile liest dann zu wenig und meldet BadZipFile (→ 400, gemessen
+            # vom Blindprüfer).
+            if info_json.file_size > _DATA_JSON_MAX_BYTES:
+                raise HTTPException(status_code=400, detail="data.json ist entpackt größer als 500 MB")
+            payload = _validate_payload(_lese_eintrag(zf, info_json))
             eintraege = _bild_eintraege(zf)
 
             # #129: Reihenfolge — (1) alles prüfen und vollständig lesen, Bilder
@@ -550,10 +605,24 @@ async def restore(file: UploadFile = File(...), confirm: str = Form("")):
             try:
                 images = _bilder_bereitstellen(zf, eintraege, zwischen)
                 counts = _tabellen_einspielen(payload, vor_commit=tausch.tauschen)
-            except BaseException:
-                tausch.zuruecknehmen()
-                shutil.rmtree(zwischen, ignore_errors=True)
-                _sequenzen_reparieren()
+            except BaseException as exc:
+                zurueck = tausch.zuruecknehmen()
+                if zurueck:
+                    shutil.rmtree(zwischen, ignore_errors=True)
+                if tausch.begonnen:
+                    _sequenzen_reparieren()
+                if not zurueck:
+                    # Die ursprüngliche Antwort sagte womöglich „Es wurde nichts
+                    # geändert" — das stimmt dann nicht mehr. Ehrlich melden; die
+                    # Ordner bleiben liegen (409 bis zur Prüfung, Fehlerzeile im Log).
+                    raise HTTPException(
+                        status_code=500,
+                        detail=(
+                            "Restore abgebrochen, und der Bildordner ließ sich nicht vollständig zurücktauschen. "
+                            "Die Datenbank ist im alten Stand; alte und neue Bilder liegen in .restore-Ordnern im "
+                            "Bildordner — bitte von Hand prüfen."
+                        ),
+                    ) from exc
                 raise
             tausch.abschliessen()
     finally:
