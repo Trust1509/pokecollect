@@ -442,7 +442,7 @@ def _parse_success(resp) -> ReaderResult:
     """
     try:
         data = resp.json()
-    except ValueError as exc:
+    except (ValueError, RecursionError) as exc:  # #138: tief verschachtelter Rumpf
         log.warning("VLM-Antwort kein JSON: %s", exc)
         return ReaderResult(None, None, None)
 

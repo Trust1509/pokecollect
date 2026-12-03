@@ -199,3 +199,62 @@ def test_scan_resolve_lehnt_unendlich_nan_und_negativ_mit_422_ab(client, roh):
     # wurde zu voller Sicherheit 1.0, Infinity sollte einen 500 auslösen (Blindprüfer).
     r = client.post("/api/v1/scan/resolve", content=roh, headers={"Content-Type": "application/json"})
     assert r.status_code == 422, r.text
+
+
+# ── Nacharbeit 2 (Blindprüfer) ───────────────────────────────────────────────
+
+
+def _tiefer_rumpf():
+    import httpx
+
+    return httpx.Response(200, content=b"[" * 100_000 + b"]" * 100_000)
+
+
+def test_vlm_tief_verschachtelter_rumpf_wirft_nicht():
+    # BLOCKER der NA1: im OpenAI-/OpenRouter-Pfad endete das mit 500 (gemessen
+    # an der echten App), im Gemini-Pfad war es schon behoben.
+    res = vlm.classify(_tiefer_rumpf())
+    assert res.reads is None and res.fehler_art is None
+
+
+def test_gemini_tief_verschachtelter_rumpf_zaehlt_mit_0_tokens():
+    res = gemini._klassifiziere(_tiefer_rumpf())
+    assert res.reads is None and res.tokens == 0 and res.fehler_art is None
+
+
+def test_neuanlage_des_tages_mit_unlesbaren_tokens(client, monkeypatch):
+    import app.api.v1.scan as scan_api
+    from app.database import SessionLocal
+    from app.models.gemini_usage import GeminiUsage
+
+    tag = "2099-02-38"
+    monkeypatch.setattr(scan_api, "_today_utc", lambda: tag)
+    db = SessionLocal()
+    try:
+        scan_api._record_usage(db, RIESIG)
+        db.expire_all()
+        row = db.get(GeminiUsage, tag)
+        assert (row.requests, row.tokens) == (1, 0)
+    finally:
+        row = db.get(GeminiUsage, tag)
+        if row is not None:
+            db.delete(row)
+            db.commit()
+        db.close()
+
+
+@pytest.mark.parametrize("modul", ["app.services.zahlen", "app.services.cron", "app.schemas._grenzen",
+                                   "app.services.fremdbild_abruf"])
+def test_module_lassen_sich_als_erstes_importieren(modul):
+    # NA1 hatte einen Import-Zyklus eingebaut (zahlen → app.schemas → card →
+    # bild_spiegel → fremdbild_abruf → zahlen); verdeckt, weil app.main und die
+    # conftest zuerst andere Module laden. Frischer Interpreter je Modul.
+    import os
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    backend = Path(__file__).resolve().parents[1]
+    r = subprocess.run([sys.executable, "-c", f"import {modul}"], cwd=backend, env=os.environ.copy(),
+                       capture_output=True, text=True, timeout=120)
+    assert r.returncode == 0, r.stderr[-800:]

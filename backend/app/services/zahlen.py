@@ -17,13 +17,14 @@ alles andere ist `None`.
 import logging
 from typing import Optional
 
-from app.schemas._grenzen import PG_INTEGER_MAX
 
 log = logging.getLogger(__name__)
 
-# Größter Wert einer PostgreSQL-Spalte vom Typ integer (int4) — derselbe Wert wie
-# die Schema-Grenzen aus #117, nicht ein zweites Mal geführt (#138).
-INT4_MAX = PG_INTEGER_MAX
+# Größter Wert einer PostgreSQL-Spalte vom Typ integer (int4) — EINE Fassung im
+# Repo: `schemas/_grenzen.py::PG_INTEGER_MAX` liest sie von hier (#138). Dieses
+# Modul importiert bewusst nichts aus `app` — sonst zieht `app.schemas` über
+# card → bild_spiegel → fremdbild_abruf einen Zyklus zurück hierher (Blindprüfer).
+INT4_MAX = 2**31 - 1
 
 
 def ganzzahl_aus_text(text: Optional[str], max_wert: Optional[int] = None) -> Optional[int]:
