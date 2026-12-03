@@ -79,6 +79,11 @@ def _stand_b_unveraendert(client, karte_b: int):
     assert r.status_code == 200, "Datenbank wurde trotz Ablehnung ersetzt (Karte aus Stand B fehlt)"
     assert (_bilder() / BILD_A).read_bytes() == INHALT_A, "Bild aus Stand A verändert oder gelöscht"
     assert (_bilder() / BILD_B).read_bytes() == INHALT_B, "Bildordner wurde trotz Ablehnung geleert"
+    # setval ist nicht transaktional: Nach einem Rückrollen müssen die
+    # Sequenzen wieder zum alten Tabellenstand passen (im Lauf gemessen).
+    r = client.post("/api/v1/cards", json={"kartenname": "Nach-Ablehnung-129"})
+    assert r.status_code == 201, f"INSERT nach abgelehntem Restore kollidiert (Sequenz?): {r.text}"
+    client.delete(f"/api/v1/cards/{r.json()['id']}")
     assert _zwischenordner() == [], f"Zwischenordner blieb liegen: {_zwischenordner()}"
 
 
@@ -221,20 +226,6 @@ def test_unterordner_im_backup_kommen_zurueck(client, stand):
         shutil.rmtree(_bilder() / "unter_129", ignore_errors=True)
 
 
-def test_backup_laesst_reste_eines_abgebrochenen_restore_aus(client):
-    # Ein abgebrochener Lauf (Prozess beendet) kann einen Zwischenordner im
-    # Bildordner hinterlassen. Er ist kein Bestand und gehört nicht ins Backup;
-    # das nächste erfolgreiche Restore räumt ihn mit dem Alt-Bestand ab.
-    rest = _bilder() / ".restore-neu-abgebrochen129"
-    rest.mkdir()
-    (rest / "bild.jpg").write_bytes(INHALT_A)
-    try:
-        zf = zipfile.ZipFile(io.BytesIO(client.get("/api/v1/data/backup").content))
-        assert not [n for n in zf.namelist() if ".restore-" in n], zf.namelist()
-    finally:
-        import shutil
-
-        shutil.rmtree(rest, ignore_errors=True)
 
 
 def test_dateiname_zugleich_ordner_gibt_400(client, stand):
@@ -242,3 +233,172 @@ def test_dateiname_zugleich_ordner_gibt_400(client, stand):
     r = _restore(client, zip_bytes)
     assert r.status_code == 400, r.text
     _stand_b_unveraendert(client, stand["karte_b"])
+
+
+# ── Nacharbeit 1 (Panel-Funde): jede Ablehnung 400/409/507, nie 500 ──────────
+
+
+def _payload(zip_bytes: bytes) -> dict:
+    return json.loads(zipfile.ZipFile(io.BytesIO(zip_bytes)).read("data.json"))
+
+
+def _datenstrom_kippen(zip_bytes: bytes, name: str) -> bytes:
+    """Ein Byte mitten im KOMPRIMIERTEN Datenstrom eines Eintrags kippen."""
+    info = zipfile.ZipFile(io.BytesIO(zip_bytes)).getinfo(name)
+    roh = bytearray(zip_bytes)
+    o = info.header_offset
+    assert roh[o:o + 4] == b"PK\x03\x04"
+    start = o + 30 + int.from_bytes(roh[o + 26:o + 28], "little") + int.from_bytes(roh[o + 28:o + 30], "little")
+    roh[start + info.compress_size // 2] ^= 0xFF
+    return bytes(roh)
+
+
+def _mit_kompression(zip_bytes: bytes, name: str, daten: bytes, art: int) -> bytes:
+    buf = io.BytesIO()
+    with zipfile.ZipFile(io.BytesIO(zip_bytes)) as zin, zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zout:
+        for info in zin.infolist():
+            zout.writestr(info.filename, zin.read(info.filename))
+        zout.writestr(name, daten, compress_type=art)
+    return buf.getvalue()
+
+
+def test_nul_in_einem_text_gibt_400(client, stand):
+    payload = _payload(stand["zip_a"])
+    payload["tables"]["pokemon_cards"][0]["kartenname"] = "Null\x00Karte"
+    r = _restore(client, _umbauen(stand["zip_a"], ersetze_data_json=json.dumps(payload).encode("utf-8")))
+    assert r.status_code == 400, r.text
+    _stand_b_unveraendert(client, stand["karte_b"])
+
+
+@pytest.mark.parametrize("art", [zipfile.ZIP_LZMA, zipfile.ZIP_BZIP2], ids=["lzma", "bzip2"])
+def test_kaputter_datenstrom_lzma_bzip2_gibt_400(client, stand, art):
+    name = "images/strom_129.jpg"
+    zip_bytes = _mit_kompression(stand["zip_a"], name, b"\xff\xd8" + b"STROM-129-" * 5000, art)
+    r = _restore(client, _datenstrom_kippen(zip_bytes, name))
+    assert r.status_code == 400, r.text
+    _stand_b_unveraendert(client, stand["karte_b"])
+
+
+def test_zu_langer_bildname_gibt_400(client, stand):
+    r = _restore(client, _umbauen(stand["zip_a"], extra=[("images/" + "n" * 256 + ".jpg", b"x")]))
+    assert r.status_code == 400, r.text
+    _stand_b_unveraendert(client, stand["karte_b"])
+
+
+def test_bildname_genau_255_bytes_wird_angenommen(client, stand):
+    name = "m" * 251 + ".jpg"
+    r = _restore(client, _umbauen(stand["zip_a"], extra=[("images/" + name, INHALT_A)]))
+    try:
+        assert r.status_code == 200, r.text
+        assert (_bilder() / name).read_bytes() == INHALT_A
+    finally:
+        (_bilder() / name).unlink(missing_ok=True)
+
+
+def test_bildordner_selbst_als_eintrag_gibt_400(client, stand):
+    r = _restore(client, _umbauen(stand["zip_a"], extra=[("images/.", b"x")]))
+    assert r.status_code == 400, r.text
+    _stand_b_unveraendert(client, stand["karte_b"])
+
+
+def test_data_json_doppelt_gibt_400(client, stand):
+    import warnings
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")  # zipfile warnt bei doppelten Namen
+        # Eine GÜLTIGE zweite data.json: sonst lehnte schon die Strukturprüfung
+        # ab, und der Test bestünde auch ohne die Prüfung auf Mehrdeutigkeit
+        # (Rot-Beweis gegen den Stand der Erstrunde gemessen).
+        zweite = zipfile.ZipFile(io.BytesIO(stand["zip_a"])).read("data.json")
+        zip_bytes = _umbauen(stand["zip_a"], extra=[("data.json", zweite)])
+    r = _restore(client, zip_bytes)
+    assert r.status_code == 400, r.text
+    _stand_b_unveraendert(client, stand["karte_b"])
+
+
+def test_tief_verschachteltes_json_gibt_400(client, stand):
+    r = _restore(client, _umbauen(stand["zip_a"], ersetze_data_json=b"[" * 100_000 + b"]" * 100_000))
+    assert r.status_code == 400, r.text
+    _stand_b_unveraendert(client, stand["karte_b"])
+
+
+def test_zu_wenig_platz_gibt_507(client, stand, monkeypatch):
+    import collections
+
+    import app.api.v1.data as data_api
+
+    nutzung = collections.namedtuple("nutzung", "total used free")
+    monkeypatch.setattr(data_api.shutil, "disk_usage", lambda _p: nutzung(10, 10, 0))
+    r = _restore(client, stand["zip_a"])
+    assert r.status_code == 507, r.text
+    _stand_b_unveraendert(client, stand["karte_b"])
+
+
+def test_tausch_scheitert_mittendrin_alles_zurueck(client, stand, monkeypatch):
+    # Der zweite Teil des Tauschs (Zwischenordner → oben) scheitert, etwa an
+    # voller Platte. Erwartet: Bilder genau zurückgetauscht, Datenbank zurück-
+    # gerollt, keine Reste. Ein Server-Fehler bleibt ein Server-Fehler (500);
+    # der TestClient reicht ihn als Ausnahme durch.
+    import errno
+    import pathlib
+
+    original = pathlib.Path.rename
+
+    def scheitert(self, ziel):
+        if self.parent.name.startswith(".restore-neu-"):
+            raise OSError(errno.ENOSPC, "simuliert: Platte voll")
+        return original(self, ziel)
+
+    monkeypatch.setattr(pathlib.Path, "rename", scheitert)
+    with pytest.raises(OSError, match="simuliert"):
+        _restore(client, stand["zip_a"])
+    monkeypatch.setattr(pathlib.Path, "rename", original)
+    _stand_b_unveraendert(client, stand["karte_b"])
+
+
+def test_commit_scheitert_nach_dem_tausch_alles_zurueck(client, stand, monkeypatch):
+    # Der Tausch ist durch, dann scheitert der Commit. Erwartet: Datenbank
+    # unverändert, Bilder genau zurückgetauscht, keine Reste, 400 ohne Interna.
+    import psycopg2
+
+    from app.database import engine
+
+    original = engine.dialect.do_commit
+    gescheitert = []
+
+    def commit_scheitert(dbapi_connection):
+        # Am Treiber, damit SQLAlchemy den Fehler selbst verpackt und den
+        # Transaktionszustand richtig führt. Nur der ERSTE Commit (der des
+        # Restore) scheitert; die Reparatur der Sequenzen danach geht durch.
+        if not gescheitert:
+            gescheitert.append(1)
+            raise psycopg2.OperationalError("simuliert: Verbindung beim Commit verloren")
+        return original(dbapi_connection)
+
+    monkeypatch.setattr(engine.dialect, "do_commit", commit_scheitert)
+    r = _restore(client, stand["zip_a"])
+    monkeypatch.undo()
+    assert r.status_code == 400, r.text
+    _stand_b_unveraendert(client, stand["karte_b"])
+
+
+def test_reste_eines_abgestuerzten_restore_verweigern_und_kommen_ins_backup(client, stand):
+    # Stirbt der Prozess mitten im Tausch, bleiben Ordner liegen, die die
+    # einzigen Kopien von Bildern sein können. Sie verschwinden nicht still:
+    # das nächste Restore verweigert (409), das Backup nimmt sie mit.
+    rest = _bilder() / (".restore-alt-" + "a" * 32)
+    rest.mkdir()
+    (rest / "gerettet.jpg").write_bytes(INHALT_A)
+    try:
+        r = _restore(client, stand["zip_a"])
+        assert r.status_code == 409, r.text
+        assert rest.name in r.json()["detail"]
+        assert (rest / "gerettet.jpg").read_bytes() == INHALT_A
+        r = client.get(f"/api/v1/cards/{stand['karte_b']}")
+        assert r.status_code == 200, "Datenbank trotz 409 ersetzt"
+        zf = zipfile.ZipFile(io.BytesIO(client.get("/api/v1/data/backup").content))
+        assert f"images/{rest.name}/gerettet.jpg" in zf.namelist()
+    finally:
+        import shutil
+
+        shutil.rmtree(rest, ignore_errors=True)

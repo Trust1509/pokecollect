@@ -16,7 +16,9 @@ import csv
 import io
 import json
 import logging
+import lzma
 import os
+import re
 import shutil
 import tempfile
 import uuid
@@ -49,13 +51,23 @@ RESTORE_MAX_BYTES = 500 * 1024 * 1024  # 500 MB
 RESTORE_CONFIRM = "JA_WIRKLICH"
 
 # #129: Zwischen- und Alt-Ordner des Restore liegen IM Bildordner (gleiches
-# Dateisystem → rename atomar). Das Backup lässt sie aus, falls ein
-# abgebrochener Lauf einen zurückgelassen hat.
+# Dateisystem → jedes einzelne rename ist atomar; der Tausch aus vielen renames
+# ist es nicht, deshalb das Protokoll in _Tausch). Bleibt nach einem
+# Absturz einer liegen, verweigert das nächste Restore (409), und das Backup
+# nimmt ihn mit — nichts davon verschwindet still.
 _RESTORE_PRAEFIX = ".restore-"
-_ZIP_VERSCHLUESSELT = 0x1  # Bit 0 der Allzweck-Flags (APPNOTE 4.4.4)
-# Lesefehler eines ZIP-Eintrags (siehe _lese_eintrag). RuntimeError: zipfile
-# meldet so einen verschlüsselten Eintrag ohne Passwort.
-_ZIP_LESEFEHLER = (zipfile.BadZipFile, zlib.error, EOFError, RuntimeError, NotImplementedError)
+_RESTORE_REST = re.compile(r"^\.restore-(neu|alt)-[0-9a-f]{32}$")
+# Lesefehler eines ZIP-Eintrags (siehe _lese_eintrag), gemessen im Panel:
+# BadZipFile (Prüfsumme), zlib.error (DEFLATE), LZMAError (LZMA), OSError
+# (BZIP2 „Invalid data stream"), EOFError (abgeschnitten), RuntimeError
+# (verschlüsselt, zipfile verlangt ein Passwort), NotImplementedError
+# (unbekannte Kompression). Gefangen NUR um zf.open und src.read — ein
+# OSError beim Schreiben ist ein Serverproblem und bleibt ungefangen.
+_ZIP_LESEFEHLER = (
+    zipfile.BadZipFile, zlib.error, lzma.LZMAError, OSError, EOFError, RuntimeError, NotImplementedError,
+)
+# Längster Name eines Pfadteils auf ext4/ZFS/btrfs (NAME_MAX), in Bytes.
+_NAME_MAX_BYTES = 255
 
 
 # ── Hilfen ────────────────────────────────────────────────────────────────────
@@ -171,9 +183,6 @@ def backup():
                         # geholt, und ihre Namen hängen am JWT-Geheimnis.
                         if rel.startswith(f"{bild_spiegel.UNTERORDNER}/"):
                             continue
-                        # #129: Reste eines abgebrochenen Restore sind kein Bestand.
-                        if rel.startswith(_RESTORE_PRAEFIX):
-                            continue
                         zf.write(p, arcname=f"images/{rel}")
         tmp.close()
     except Exception:
@@ -196,7 +205,7 @@ def _validate_payload(raw: bytes) -> dict:
     """Struktur + Versionsfeld prüfen — VOR jeder destruktiven Aktion."""
     try:
         payload = json.loads(raw)
-    except (ValueError, UnicodeDecodeError):
+    except (ValueError, UnicodeDecodeError, RecursionError):  # #129: tief verschachtelt → 400
         raise HTTPException(status_code=400, detail="data.json ist kein gültiges JSON")
     if not isinstance(payload, dict) or not isinstance(payload.get("tables"), dict):
         raise HTTPException(status_code=400, detail="data.json hat nicht die erwartete Struktur (tables fehlt)")
@@ -213,11 +222,14 @@ def _validate_payload(raw: bytes) -> dict:
     return payload
 
 
-def _restore_tables(payload: dict) -> dict[str, int]:
+def _restore_tables(payload: dict, vor_commit=None) -> dict[str, int]:
     """
     DESTRUKTIV: alle Tabellen leeren (umgekehrte FK-Ordnung), dann aus dem
     Backup befüllen (FK-Ordnung via sorted_tables). Eine Transaktion —
     schlägt etwas fehl, bleibt die alte DB unangetastet.
+
+    `vor_commit` (#129) läuft als Letztes INNERHALB der Transaktion: Wirft es,
+    rollt die Datenbank zurück. Der Restore tauscht dort die Bilder.
     """
     tables = list(Base.metadata.sorted_tables)
     counts: dict[str, int] = {}
@@ -249,63 +261,87 @@ def _restore_tables(payload: dict) -> dict[str, int]:
                 conn.execute(table.insert(), prepared)
             counts[table.name] = len(prepared)
 
-        # PostgreSQL-Sequenzen auf MAX(id) nachziehen — sonst kollidiert der
-        # nächste INSERT nach dem Restore mit bestehenden IDs.
-        for table in tables:
-            pk_cols = list(table.primary_key.columns)
-            if len(pk_cols) != 1 or not isinstance(pk_cols[0].type, Integer):
-                continue
-            col = pk_cols[0]
-            seq = conn.execute(
-                text("SELECT pg_get_serial_sequence(:t, :c)"),
-                {"t": table.name, "c": col.name},
-            ).scalar()
-            if seq:
-                # Tabellen-/Spaltennamen stammen aus den eigenen Models (kein User-Input).
-                conn.execute(text(
-                    f"SELECT setval('{seq}', COALESCE((SELECT MAX({col.name}) FROM {table.name}), 1), "
-                    f"(SELECT MAX({col.name}) FROM {table.name}) IS NOT NULL)"
-                ))
+        _sequenzen_nachziehen(conn)
+        if vor_commit is not None:
+            vor_commit()
     return counts
+
+
+def _sequenzen_nachziehen(conn) -> None:
+    """
+    PostgreSQL-Sequenzen auf MAX(id) nachziehen — sonst kollidiert der nächste
+    INSERT nach dem Restore mit bestehenden IDs.
+
+    ACHTUNG (#129, im eigenen Test gemessen): `setval` ist NICHT transaktional.
+    Rollt die Restore-Transaktion NACH diesem Schritt zurück (Bildtausch oder
+    Commit scheitert), stehen die Sequenzen auf dem Stand des Backups, die
+    Tabellen wieder auf dem alten — der nächste INSERT kollidiert. Der Restore
+    ruft diese Funktion deshalb nach jedem Rückrollen erneut auf
+    (`_sequenzen_reparieren`).
+    """
+    for table in Base.metadata.sorted_tables:
+        pk_cols = list(table.primary_key.columns)
+        if len(pk_cols) != 1 or not isinstance(pk_cols[0].type, Integer):
+            continue
+        col = pk_cols[0]
+        seq = conn.execute(
+            text("SELECT pg_get_serial_sequence(:t, :c)"),
+            {"t": table.name, "c": col.name},
+        ).scalar()
+        if seq:
+            # Tabellen-/Spaltennamen stammen aus den eigenen Models (kein User-Input).
+            conn.execute(text(
+                f"SELECT setval('{seq}', COALESCE((SELECT MAX({col.name}) FROM {table.name}), 1), "
+                f"(SELECT MAX({col.name}) FROM {table.name}) IS NOT NULL)"
+            ))
+
+
+def _sequenzen_reparieren() -> None:
+    """Nach einem zurückgerollten Restore: Sequenzen wieder an den ALTEN Tabellenstand (#129)."""
+    try:
+        with engine.begin() as conn:
+            _sequenzen_nachziehen(conn)
+    except Exception:  # noqa: BLE001 — der ursprüngliche Fehler soll durchkommen, nicht dieser
+        logger.error("Restore: Sequenzen ließen sich nach dem Rückrollen nicht nachziehen", exc_info=True)
 
 
 def _lese_eintrag(zf: zipfile.ZipFile, info: zipfile.ZipInfo, ziel=None) -> bytes | None:
     """
     Einen ZIP-Eintrag vollständig lesen (#129) — in den Speicher oder, mit
-    `ziel`, blockweise in eine offene Datei. Jeder LESEfehler wird 400: falsche
-    Prüfsumme (BadZipFile „Bad CRC-32"), kaputter Datenstrom (zlib.error,
-    EOFError), Verschlüsselung (RuntimeError), unbekannte Kompression
-    (NotImplementedError). Ein SCHREIBfehler (`ziel.write`, z. B. volle Platte)
-    bleibt bewusst ungefangen: Das ist kein kaputtes Backup, sondern ein Problem
-    des Servers.
+    `ziel`, blockweise in eine offene Datei. Jeder LESEfehler wird 400 (Liste
+    und Belege bei `_ZIP_LESEFEHLER`). Ein SCHREIBfehler (`ziel.write`, z. B.
+    volle Platte) liegt bewusst AUSSERHALB der Fänge: Das ist kein kaputtes
+    Backup, sondern ein Problem des Servers.
     """
-    if info.flag_bits & _ZIP_VERSCHLUESSELT:
-        raise HTTPException(status_code=400, detail=f"Verschlüsselter Eintrag im ZIP: {info.filename}")
-    teile = []
+    kaputt = HTTPException(status_code=400, detail=f"Eintrag im ZIP ist beschädigt oder verschlüsselt: {info.filename}")
     try:
-        with zf.open(info) as src:
-            while True:
-                try:
-                    block = src.read(1024 * 1024)
-                except _ZIP_LESEFEHLER:
-                    raise HTTPException(status_code=400, detail=f"Eintrag im ZIP ist beschädigt: {info.filename}")
-                if not block:
-                    break
-                if ziel is None:
-                    teile.append(block)
-                else:
-                    ziel.write(block)
+        src = zf.open(info)
     except _ZIP_LESEFEHLER:
-        # zf.open selbst (lokaler Kopf kaputt, Verschlüsselung, Kompression)
-        raise HTTPException(status_code=400, detail=f"Eintrag im ZIP ist beschädigt: {info.filename}")
+        raise kaputt from None
+    teile = []
+    with src:
+        while True:
+            try:
+                block = src.read(1024 * 1024)
+            except _ZIP_LESEFEHLER:
+                raise kaputt from None
+            if not block:
+                break
+            if ziel is None:
+                teile.append(block)
+            else:
+                ziel.write(block)
     return b"".join(teile) if ziel is None else None
 
 
 def _bild_eintraege(zf: zipfile.ZipFile) -> list[tuple[zipfile.ZipInfo, tuple[str, ...]]]:
     """
     Alle Bild-Einträge prüfen, BEVOR irgendetwas geschrieben wird (#129):
-    Pfad (kein absoluter Pfad, kein „..", kein leerer Teil) und keine Datei,
-    die zugleich Ordner eines anderen Eintrags wäre. Liefert (Eintrag, Pfadteile).
+    Pfad (kein „..", nicht der Bildordner selbst — `images/.` normalisiert
+    PurePosixPath zu keinem Teil), kein Pfadteil über NAME_MAX Bytes, und keine
+    Datei, die zugleich Ordner eines anderen Eintrags wäre. `./` und `//`
+    normalisiert PurePosixPath und bleiben im Bildordner. Liefert (Eintrag,
+    Pfadteile).
     """
     eintraege: list[tuple[zipfile.ZipInfo, tuple[str, ...]]] = []
     for info in zf.infolist():
@@ -314,8 +350,10 @@ def _bild_eintraege(zf: zipfile.ZipFile) -> list[tuple[zipfile.ZipInfo, tuple[st
             continue
         rel = PurePosixPath(name).relative_to("images")
         teile = rel.parts
-        if not teile or rel.is_absolute() or any(t in ("", ".", "..") for t in teile):
+        if not teile or rel.is_absolute() or ".." in teile:
             raise HTTPException(status_code=400, detail=f"Unsicherer Pfad im ZIP: {name}")
+        if any(len(t.encode("utf-8", "surrogateescape")) > _NAME_MAX_BYTES for t in teile):
+            raise HTTPException(status_code=400, detail=f"Name im ZIP zu lang (höchstens {_NAME_MAX_BYTES} Bytes je Teil): {name[:80]}…")
         eintraege.append((info, teile))
     dateien = {teile for _, teile in eintraege}
     ordner = {teile[:i] for _, teile in eintraege for i in range(1, len(teile))}
@@ -340,41 +378,114 @@ def _bilder_bereitstellen(zf: zipfile.ZipFile, eintraege, zwischen: Path) -> int
     return len(eintraege)
 
 
-def _bilder_tauschen(images_dir: Path, zwischen: Path, token: str) -> None:
+class _Tausch:
     """
-    Bestand gegen den Zwischenordner tauschen (#129). Alles Bisherige (auch die
-    Ablage des Bild-Spiegels und Reste abgebrochener Läufe) wandert zuerst in
-    einen Alt-Ordner, dann rückt der Inhalt des Zwischenordners nach oben, dann
-    wird der Alt-Ordner gelöscht. Beide Ordner liegen IM Bildordner — er kann ein
-    eingehängtes Volume sein, das sich selbst nicht umbenennen lässt; innerhalb
-    desselben Dateisystems ist jedes rename atomar.
+    Bestand gegen den Zwischenordner tauschen — mit Protokoll, damit er sich
+    genau zurücknehmen lässt (#129).
 
-    GRENZE: Scheitert ein rename mittendrin (Rechte, Platte), ist die Datenbank
-    schon ersetzt und der Bildordner gemischt; der Alt-Ordner bleibt dann stehen
-    (nichts ist gelöscht) und der Fehler steht im Log.
+    `tauschen()`: Alles Bisherige (auch die Ablage des Bild-Spiegels) wandert in
+    den Alt-Ordner, dann rückt der Inhalt des Zwischenordners nach oben; jedes
+    gelungene rename wird protokolliert. Läuft INNERHALB der Datenbank-
+    Transaktion (`vor_commit`): wirft es, rollt auch die Datenbank zurück.
+    `zuruecknehmen()`: genau die protokollierten renames rückwärts — EINE
+    Stelle für beide Fälle, ein rename scheitert mitten im Tausch oder danach
+    der Commit; der Restore ruft es in seinem Fehlerzweig auf.
+    `abschliessen()`: erst nach dem Commit — Alt-Ordner löschen.
+
+    Beide Ordner liegen IM Bildordner: Er kann ein eingehängtes Volume sein, das
+    sich selbst nicht umbenennen lässt; im selben Dateisystem ist jedes einzelne
+    rename atomar, der Tausch aus vielen renames nicht — daher das Protokoll.
+    GRENZE: Scheitert auch das Zurücknehmen (oder stirbt der Prozess mitten im
+    Tausch), bleiben Zwischen- und/oder Alt-Ordner liegen. Dann steht eine
+    Fehlerzeile im Log, das Backup nimmt beide Ordner mit, und jedes weitere
+    Restore verweigert mit 409, bis jemand sie angesehen hat (`_reste_pruefen`).
     """
-    alt = images_dir / f"{_RESTORE_PRAEFIX}alt-{token}"
-    alt.mkdir()
-    for kind in list(images_dir.iterdir()):
-        if kind.name in (zwischen.name, alt.name):
-            continue
-        kind.rename(alt / kind.name)
-    for kind in list(zwischen.iterdir()):
-        kind.rename(images_dir / kind.name)
-    zwischen.rmdir()
-    shutil.rmtree(alt, ignore_errors=True)
+
+    def __init__(self, images_dir: Path, zwischen: Path, alt: Path):
+        self.images_dir, self.zwischen, self.alt = images_dir, zwischen, alt
+        self.nach_alt: list[str] = []
+        self.nach_oben: list[str] = []
+
+    def tauschen(self) -> None:
+        self.alt.mkdir()
+        for kind in sorted(self.images_dir.iterdir()):
+            if kind.name in (self.zwischen.name, self.alt.name):
+                continue
+            kind.rename(self.alt / kind.name)
+            self.nach_alt.append(kind.name)
+        for kind in sorted(self.zwischen.iterdir()):
+            kind.rename(self.images_dir / kind.name)
+            self.nach_oben.append(kind.name)
+
+    def zuruecknehmen(self) -> None:
+        if not self.alt.exists():  # Tausch nie begonnen oder schon zurückgenommen
+            return
+        try:
+            for name in reversed(self.nach_oben):
+                (self.images_dir / name).rename(self.zwischen / name)
+            self.nach_oben.clear()
+            for name in reversed(self.nach_alt):
+                (self.alt / name).rename(self.images_dir / name)
+            self.nach_alt.clear()
+            self.alt.rmdir()
+        except OSError:
+            logger.error(
+                "Restore: Bildordner ließ sich nicht zurücktauschen — alter Bestand liegt (teils) in %s, "
+                "neuer in %s. Bitte von Hand prüfen; weitere Restores verweigern, solange die Ordner liegen.",
+                self.alt, self.zwischen, exc_info=True,
+            )
+
+    def abschliessen(self) -> None:
+        self.zwischen.rmdir()  # leer nach dem Tausch
+        shutil.rmtree(self.alt)
 
 
-def _tabellen_einspielen(payload: dict) -> dict[str, int]:
+def _reste_pruefen(images_dir: Path) -> None:
+    """Reste eines abgestürzten Restore → 409, statt sie still mitzulöschen (#129)."""
+    reste = sorted(p.name for p in images_dir.iterdir() if _RESTORE_REST.match(p.name))
+    if reste:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                f"Im Bildordner liegen Reste eines abgebrochenen Restore ({', '.join(reste)}). "
+                "Sie können Bilder enthalten, die sonst verloren wären — bitte erst von Hand prüfen und "
+                "entfernen. Es wurde nichts geändert."
+            ),
+        )
+
+
+def _platz_pruefen(images_dir: Path, eintraege) -> None:
+    """
+    Der Zwischenordner braucht Platz, solange der alte Bestand noch liegt (#129).
+    Vorab gegen die im ZIP angegebenen entpackten Größen prüfen → 507 statt einer
+    vollen Platte mitten im Lauf (der Bildordner kann sich die Platte mit der
+    Datenbank und fremden Diensten teilen).
+    """
+    bedarf = sum(info.file_size for info, _ in eintraege)
+    frei = shutil.disk_usage(images_dir).free
+    if bedarf > frei:
+        raise HTTPException(
+            status_code=507,
+            detail=(
+                f"Nicht genug freier Platz für die Bilder des Backups: benötigt {bedarf // 2**20} MB, "
+                f"frei {frei // 2**20} MB (der alte Bestand bleibt bis zum Tausch liegen). Es wurde nichts geändert."
+            ),
+        )
+
+
+def _tabellen_einspielen(payload: dict, vor_commit=None) -> dict[str, int]:
     """
     `_restore_tables` mit sauberer Ablehnung (#129): Passt das Backup nicht zur
     Datenbank (doppelte Schlüssel, Werte außerhalb des Spaltentyps, verletzte
-    Fremdschlüssel), rollt die Transaktion zurück und die Antwort ist 400 —
-    nicht 500 und ohne Datenbank-Interna; die Einzelheit steht im Log.
+    Fremdschlüssel; NUL in einem Text — das wirft psycopg2 als ValueError, ohne
+    dass SQLAlchemy es verpackt, gemessen im Panel), rollt die Transaktion
+    zurück und die Antwort ist 400 — nicht 500 und ohne Datenbank-Interna; die
+    Einzelheit steht im Log. Ein Fehler aus `vor_commit` (Bildtausch, OSError)
+    wird NICHT umgedeutet.
     """
     try:
-        return _restore_tables(payload)
-    except SQLAlchemyError as exc:
+        return _restore_tables(payload, vor_commit=vor_commit)
+    except (SQLAlchemyError, ValueError) as exc:
         logger.warning("Restore: Tabellen ließen sich nicht einspielen: %s", getattr(exc, "orig", exc))
         raise HTTPException(
             status_code=400,
@@ -413,27 +524,38 @@ async def restore(file: UploadFile = File(...), confirm: str = Form("")):
         except zipfile.BadZipFile:
             raise HTTPException(status_code=400, detail="Datei ist kein gültiges ZIP")
         with zf:
-            if "data.json" not in zf.namelist():
+            anzahl_data_json = zf.namelist().count("data.json")
+            if anzahl_data_json == 0:
                 raise HTTPException(status_code=400, detail="ZIP enthält keine data.json — kein PokéCollect-Backup")
+            if anzahl_data_json > 1:
+                raise HTTPException(status_code=400, detail="ZIP enthält data.json mehrfach — nicht eindeutig")
             payload = _validate_payload(_lese_eintrag(zf, zf.getinfo("data.json")))
             eintraege = _bild_eintraege(zf)
 
             # #129: Reihenfolge — (1) alles prüfen und vollständig lesen, Bilder
-            # in einen Zwischenordner; (2) Tabellen in EINER Transaktion; (3)
-            # Bilder tauschen. Scheitert (1) oder (2), ist nichts Bestehendes
-            # angefasst und der Zwischenordner wird abgeräumt.
+            # in einen Zwischenordner; (2) Tabellen in EINER Transaktion, an
+            # deren Ende (vor dem Commit) die Bilder getauscht werden; (3) erst
+            # nach dem Commit den alten Bestand löschen. Scheitert irgendetwas
+            # vor dem Commit oder der Commit selbst, wird der Tausch genau
+            # zurückgenommen, die Datenbank rollt zurück, der Zwischenordner
+            # wird abgeräumt.
             images_dir = Path(settings.images_dir)
             images_dir.mkdir(parents=True, exist_ok=True)
+            _reste_pruefen(images_dir)
+            _platz_pruefen(images_dir, eintraege)
             token = uuid.uuid4().hex
             zwischen = images_dir / f"{_RESTORE_PRAEFIX}neu-{token}"
+            tausch = _Tausch(images_dir, zwischen, images_dir / f"{_RESTORE_PRAEFIX}alt-{token}")
             zwischen.mkdir()
             try:
                 images = _bilder_bereitstellen(zf, eintraege, zwischen)
-                counts = _tabellen_einspielen(payload)
+                counts = _tabellen_einspielen(payload, vor_commit=tausch.tauschen)
             except BaseException:
+                tausch.zuruecknehmen()
                 shutil.rmtree(zwischen, ignore_errors=True)
+                _sequenzen_reparieren()
                 raise
-            _bilder_tauschen(images_dir, zwischen, token)
+            tausch.abschliessen()
     finally:
         os.unlink(tmp.name)
 
