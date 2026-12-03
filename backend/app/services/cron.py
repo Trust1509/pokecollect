@@ -15,7 +15,7 @@ from app.database import SessionLocal, run_with_session
 from app.models.card import PokemonCard
 from app.models.setting import AppSetting
 from app.services.pricing import refresh_prices_for_cards, refresh_sealed_prices
-from app.services.zahlen import ganzzahl_aus_text
+from app.services.zahlen import einstellung_als_zahl
 
 log = logging.getLogger(__name__)
 scheduler = AsyncIOScheduler()
@@ -99,10 +99,12 @@ def _price_update_hour(db: Session) -> int:
     except Exception as exc:  # DB evtl. noch nicht bereit → Default nutzen
         log.warning("price_update_hour nicht lesbar (%s) – nutze 03:00.", exc)
         return 3
-    # #124/#134: Ein unlesbarer WERT (z. B. „²" aus einem alten Auszug) ist kein
-    # DB-Fehler — er fällt still auf 3 Uhr, statt durch den Fang oben zu laufen.
-    stunde = ganzzahl_aus_text(row.value.strip()) if row and row.value else None
-    return 3 if stunde is None else min(23, stunde)
+    # #139: DIESELBE Leseroutine wie die Einstellungsseite (zahlen.einstellung_als_zahl),
+    # dann auf 0–23 gekappt — vorher las der Zeitplan „+7" oder „1_0" als 3, während
+    # die Seite 7 bzw. 10 zeigte. Unlesbar („²", „abc") → 3 mit Warnung.
+    if not row or not row.value:
+        return 3
+    return max(0, min(23, einstellung_als_zahl(row.value, 3)))
 
 
 async def _price_update_job():

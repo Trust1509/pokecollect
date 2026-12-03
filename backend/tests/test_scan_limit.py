@@ -105,3 +105,60 @@ def test_scan_rejects_non_image_content_type(client, png_bytes):
         files={"file": ("scan.txt", png_bytes, "text/plain")},
     )
     assert r.status_code == 400
+
+
+# ── #139: Durchsetzung mit einem Wert aus einem Alt-Backup ───────────────────
+
+
+@pytest.fixture()
+def limit_roh(client):
+    """gemini_daily_limit ROH in die DB schreiben (wie ein Restore), danach zurück."""
+    from app.models.setting import AppSetting
+
+    gesetzt = {}
+
+    def setzen(wert):
+        db = SessionLocal()
+        try:
+            row = db.get(AppSetting, "gemini_daily_limit")
+            gesetzt.setdefault("alt", row.value if row else None)
+            if row:
+                row.value = wert
+            else:
+                db.add(AppSetting(key="gemini_daily_limit", value=wert))
+            db.commit()
+        finally:
+            db.close()
+
+    yield setzen
+
+    db = SessionLocal()
+    try:
+        row = db.get(AppSetting, "gemini_daily_limit")
+        if row is not None:
+            row.value = gesetzt.get("alt") if gesetzt.get("alt") is not None else "0"
+            db.commit()
+    finally:
+        db.close()
+
+
+def test_scan_mit_unlesbarem_limit_laeuft_ueber_gemini(client, gemini_calls, limit_roh, png_bytes):
+    # #124/#139: vorher warf int("²") in _gemini_limit_reached → jeder Scan 500.
+    # Unlesbar = 0 = unbegrenzt, wie die Einstellungsseite es anzeigt.
+    limit_roh("²")
+    r = client.post("/api/v1/scan", files={"file": ("scan.png", png_bytes, "image/png")})
+    assert r.status_code == 200, r.text
+    assert gemini_calls == ["image/png"]
+    assert r.json()["limit_erreicht"] is False
+
+
+def test_scan_setzt_das_limit_durch_das_die_seite_anzeigt(client, gemini_calls, daily_limit_reached, limit_roh,
+                                                           png_bytes):
+    # „+1" zeigt die Einstellungsseite als 1 an — die Durchsetzung muss dasselbe
+    # lesen (#139 Punkt 1; vorher war nur /scan/usage verdrahtet getestet).
+    limit_roh("+1")
+    assert client.get("/api/v1/settings").json()["gemini_daily_limit"] == 1
+    r = client.post("/api/v1/scan", files={"file": ("scan.png", png_bytes, "image/png")})
+    assert r.status_code == 200, r.text
+    assert gemini_calls == [], "Limit 1 bei 1 Anfrage heute: Gemini darf nicht gerufen werden"
+    assert r.json()["limit_erreicht"] is True

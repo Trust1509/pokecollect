@@ -256,7 +256,10 @@ def test_scan_usage_und_einstellungen_mit_wert_aus_alt_backup(client, roh, rpd_u
         assert r.json()["gemini_daily_limit"] == seite
         rpd = ohne.json()["limits"]["rpd"]
         if rpd_ueberschrieben is None:
-            assert rpd != rpd_ueberschrieben and rpd > 0, "Freikontingent statt Überschreibung erwartet"
+            # #139: das Freikontingent des Modells, nicht ein überschriebener Wert.
+            from app.api.v1.scan import _GEMINI_FREE_LIMITS
+            frei = {stufe["rpd"] for stufe in _GEMINI_FREE_LIMITS.values()}
+            assert rpd in frei, f"Freikontingent statt Überschreibung erwartet, war {rpd}"
         else:
             assert rpd == rpd_ueberschrieben, "Scan setzt einen anderen Wert durch, als die Seite anzeigt"
     finally:
