@@ -18,7 +18,7 @@ from app.models.pokemon_set import PokemonSet
 from app.schemas.scan import ScanCandidate, ScanMatch, ScanRawRead
 from app.services import tcgdex
 from app.services.set_sync import PTCGO_TO_SETID
-from app.services.zahlen import ascii_ganzzahl
+from app.services.zahlen import ganzzahl_aus_text
 
 log = logging.getLogger(__name__)
 
@@ -46,8 +46,8 @@ def _denominator(karten_nr: Optional[str]) -> Optional[int]:
     if not karten_nr or "/" not in karten_nr:
         return None
     part = karten_nr.split("/", 1)[1].strip()
-    # #124: nur ASCII-Ziffern — „²".isdigit() ist wahr, int("²") wirft (500 im Scan).
-    return ascii_ganzzahl(part)
+    # #124: nur Dezimalziffern — „²".isdigit() ist wahr, int("²") wirft (500 im Scan).
+    return ganzzahl_aus_text(part)
 
 
 def _norm_name(name: Optional[str]) -> str:

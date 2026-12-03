@@ -31,7 +31,7 @@ from app.services.card_creation import create_owned_card
 from app.services.collection_slots import next_free_position
 from app.services.scan.resolver import _map_rarity
 from app.services.settings import get_setting
-from app.services.zahlen import INT4_MAX, ascii_ganzzahl
+from app.services.zahlen import INT4_MAX, ganzzahl_aus_text
 
 log = logging.getLogger(__name__)
 
@@ -41,14 +41,14 @@ _CONC = 10
 def _num(local_id: Optional[str]) -> Optional[int]:
     """
     Numerische localId für die Sortierspalte `local_id_num` (Integer). #124:
-    nur ASCII-Ziffern und höchstens int4 — „²".isdigit() ist wahr, int("²")
+    nur Dezimalziffern und höchstens int4 — „²".isdigit() ist wahr, int("²")
     wirft, und ein Wert über 2**31-1 sprengt den INSERT; beides brach den
     Katalog-Lauf ab. Alles andere → None (die Karte bleibt im Katalog, nur
     ohne Sortierzahl).
     """
     if not local_id:
         return None
-    return ascii_ganzzahl(str(local_id), max_wert=INT4_MAX)
+    return ganzzahl_aus_text(str(local_id), max_wert=INT4_MAX)
 
 
 def _apply_full(row: TcgdexCatalog, tc) -> None:

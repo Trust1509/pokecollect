@@ -32,6 +32,7 @@ from app.services.scan import crop_hints, gemini, model_catalog, ocr, vlm
 from app.services.scan.rate_window import gemini_rate
 from app.services.scan.resolver import resolve_one, resolve_reads
 from app.services.tcgdex import is_allowed_image_url
+from app.services.zahlen import ganzzahl_aus_text
 
 log = logging.getLogger(__name__)
 router = APIRouter(prefix="/scan", tags=["scan"])
@@ -96,12 +97,24 @@ def _today_utc() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%d")
 
 
+def gemini_tageslimit(db: Session) -> int:
+    """
+    Setting gemini_daily_limit als Zahl; 0 = unbegrenzt. #124: Ein unlesbarer
+    Wert („²", „abc", über 4300 Stellen — etwa aus dem Restore eines
+    Alt-Backups) ist 0, wie ihn die Einstellungsseite anzeigt
+    (`settings.py::_int_or`). Vorher: `int()` warf, jeder Scan gab 500.
+    """
+    return ganzzahl_aus_text(_setting(db, "gemini_daily_limit", "0").strip()) or 0
+
+
 def _gemini_limit_reached(db: Session) -> bool:
     """
     Manuelles Tageslimit (Setting gemini_daily_limit) DURCHSETZEN (Issue #3).
     0 = unbegrenzt (bisherige Nur-Anzeige-Semantik bleibt für 0 erhalten).
     """
-    limit = int(_setting(db, "gemini_daily_limit", "0") or 0)
+    # #124: ein unlesbarer Wert (Restore eines Alt-Backups) gab 500 bei jedem
+    # Scan; jetzt 0 = unbegrenzt, wie die Einstellungsseite ihn anzeigt (_int_or).
+    limit = gemini_tageslimit(db)
     if limit <= 0:
         return False
     row = db.get(GeminiUsage, _today_utc())
@@ -187,7 +200,7 @@ def scan_usage(db: Session = Depends(get_db)):
     tier = "pro" if "pro" in (model or "").lower() else "flash"
     limits = dict(_GEMINI_FREE_LIMITS[tier])
     # Manuelles Tageslimit überschreibt (falls gesetzt > 0)
-    manual = int(_setting(db, "gemini_daily_limit", "0") or 0)
+    manual = gemini_tageslimit(db)
     if manual > 0:
         limits["rpd"] = manual
 

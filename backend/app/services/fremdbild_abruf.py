@@ -25,7 +25,7 @@ import httpx
 from PIL import Image
 
 from app.services.card_images import _MAX_UPLOAD_BYTES
-from app.services.zahlen import ascii_ganzzahl
+from app.services.zahlen import ganzzahl_aus_text
 
 USER_AGENT = "PokeCollect/0.7 (+self-hosted)"
 
@@ -61,9 +61,9 @@ async def bild_holen(url: str, *, erlaubt: Callable[[str], bool]) -> bytes:
             if not content_type.lower().startswith("image/"):
                 raise AbrufFehler(f"unerwarteter Content-Type: {content_type!r}")
             laenge = resp.headers.get("content-length", "")
-            # #124/#134: nur ASCII-Ziffern; ein unlesbarer Kopf („²", über 4300
+            # #124/#134: nur Dezimalziffern; ein unlesbarer Kopf („²", über 4300
             # Stellen) wird ignoriert, die Größe begrenzt dann der Strom unten.
-            laenge_zahl = ascii_ganzzahl(laenge)
+            laenge_zahl = ganzzahl_aus_text(laenge)
             if laenge_zahl is not None and laenge_zahl > _MAX_UPLOAD_BYTES:
                 raise AbrufFehler(f"Bild zu groß ({laenge} Bytes laut Kopf, Grenze {_MAX_UPLOAD_BYTES})")
             teile: list[bytes] = []

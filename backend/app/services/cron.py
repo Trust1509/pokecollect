@@ -15,7 +15,7 @@ from app.database import SessionLocal, run_with_session
 from app.models.card import PokemonCard
 from app.models.setting import AppSetting
 from app.services.pricing import refresh_prices_for_cards, refresh_sealed_prices
-from app.services.zahlen import ascii_ganzzahl
+from app.services.zahlen import ganzzahl_aus_text
 
 log = logging.getLogger(__name__)
 scheduler = AsyncIOScheduler()
@@ -101,7 +101,7 @@ def _price_update_hour(db: Session) -> int:
         return 3
     # #124/#134: Ein unlesbarer WERT (z. B. „²" aus einem alten Auszug) ist kein
     # DB-Fehler — er fällt still auf 3 Uhr, statt durch den Fang oben zu laufen.
-    stunde = ascii_ganzzahl(row.value.strip()) if row and row.value else None
+    stunde = ganzzahl_aus_text(row.value.strip()) if row and row.value else None
     return 3 if stunde is None else min(23, stunde)
 
 

@@ -150,7 +150,7 @@ def test_wertebereich_haelt_die_datenbankgrenze(preis):
 @given(text=texte)
 # #124: Hypothesis zog diese Fälle nur gelegentlich (Gates sporadisch rot) —
 # als feste Beispiele laufen sie jedes Mal.
-@example(text="1¹/165")
+@example(text="1/16⁵")
 @example(text="/²")
 @example(text="1/①")
 @example(text="1/" + "9" * 4301)
