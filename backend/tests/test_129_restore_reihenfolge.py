@@ -590,13 +590,75 @@ def test_fehler_nach_setval_setzt_sequenzen_genau_zurueck(client, stand, monkeyp
         echt(conn)  # alle Sequenzen stehen jetzt auf dem Backup-Stand …
         raise ValueError("simuliert: Fehler nach setval")  # … dann scheitert der Rest
 
+    vorher = data_api._sequenzen_merken()
     monkeypatch.setattr(data_api, "_sequenzen_nachziehen", setval_dann_fehler)
     r = _restore(client, stand["zip_a"])
     monkeypatch.setattr(data_api, "_sequenzen_nachziehen", echt)
     assert r.status_code == 400, r.text
-    _stand_b_unveraendert(client, stand["karte_b"])
+    # #136 NA1 (Blindprüfer): direkt vergleichen, BEVOR irgendein Helfer eine ID
+    # verbraucht — sonst blieb das alte Verhalten „zurück auf MAX(id)" grün.
+    assert data_api._sequenzen_merken() == vorher, "Sequenzen nicht genau auf den Stand von vorher"
     neu = _neue_karte_id(client)
     assert neu > geloescht, f"Sequenz zurückgedreht: neue id {neu}, gelöschte {geloescht}"
+    _stand_b_unveraendert(client, stand["karte_b"])
+
+
+def _karten_sequenz():
+    import app.api.v1.data as data_api
+
+    return next((seq, v) for seq, v in data_api._sequenzen_merken().items() if v[0] == "pokemon_cards")
+
+
+def test_zuruecksetzen_geht_nie_unter_max_id(client, stand):
+    # Mutationsprobe #136: ohne den MAX-Wächter blieb alles grün. Ein Stand von
+    # vorher, der UNTER der inzwischen höchsten id liegt (jemand fügte ein),
+    # darf nicht wiederhergestellt werden — sonst kollidiert der nächste INSERT.
+    import app.api.v1.data as data_api
+
+    seq, (tabelle, spalte, _letzter, _gerufen) = _karten_sequenz()
+    hoechste = _neue_karte_id(client)
+    assert data_api._sequenzen_zuruecksetzen({seq: (tabelle, spalte, 1, True)}) is True
+    assert _neue_karte_id(client) > hoechste
+
+
+def test_zuruecksetzen_beachtet_is_called(client, stand):
+    # Mutationsprobe #136: is_called ignoriert blieb grün. Stand (MAX, nicht
+    # gerufen) hieße „nächster Wert = MAX" — Kollision; der Wächter muss heben.
+    import app.api.v1.data as data_api
+
+    seq, (tabelle, spalte, _letzter, _gerufen) = _karten_sequenz()
+    hoechste = _neue_karte_id(client)
+    assert data_api._sequenzen_zuruecksetzen({seq: (tabelle, spalte, hoechste, False)}) is True
+    assert _neue_karte_id(client) > hoechste
+
+
+def test_scheiterndes_zuruecksetzen_meldet_ehrlich_500(client, stand, monkeypatch):
+    # #136 NA1: Vorher blieb es bei einer Logzeile und der Antwort „Es wurde
+    # nichts geändert", obwohl ID-Zähler auf dem Backup-Stand stehen konnten.
+    import app.api.v1.data as data_api
+
+    echt = data_api._sequenzen_nachziehen
+
+    def setval_dann_fehler(conn):
+        echt(conn)
+        raise ValueError("simuliert: Fehler nach setval")
+
+    echt_zurueck = data_api._sequenzen_zuruecksetzen
+    monkeypatch.setattr(data_api, "_sequenzen_nachziehen", setval_dann_fehler)
+    monkeypatch.setattr(data_api, "_sequenzen_zuruecksetzen", lambda stand: False)
+    r = _restore(client, stand["zip_a"])
+    # gezielt zurück, nicht monkeypatch.undo() (nähme den conftest-Netzschutz mit)
+    monkeypatch.setattr(data_api, "_sequenzen_nachziehen", echt)
+    monkeypatch.setattr(data_api, "_sequenzen_zuruecksetzen", echt_zurueck)
+    assert r.status_code == 500, r.text
+    assert "ID-Zähler" in r.json()["detail"] and "nichts geändert" not in r.json()["detail"]
+    assert client.get(f"/api/v1/cards/{stand['karte_b']}").status_code == 200, "Daten nicht im alten Stand"
+    # Die Zähler stehen hier absichtlich auf dem Backup-Stand — für die
+    # Folgetests auf MAX(id) heilen.
+    from app.database import engine
+
+    with engine.begin() as conn:
+        data_api._sequenzen_nachziehen(conn)
 
 
 def _lokalen_kopf_utf8_kaputt(zip_bytes: bytes, name: str) -> bytes:
@@ -644,7 +706,9 @@ def test_rest_im_backup_wird_umbenannt_und_blockiert_nicht(client, stand):
         shutil.rmtree(_bilder() / rest, ignore_errors=True)
 
 
-def test_scheiternde_light_migrations_nach_gelungenem_restore_kein_500(client, stand, monkeypatch):
+def test_scheiternde_light_migrations_nach_restore_ehrliche_500(client, stand, monkeypatch):
+    # #136 NA1: kein stilles 200 (die Oberfläche zeigt dann nur „erfolgreich"),
+    # sondern 500 mit klarer Meldung — die Daten SIND eingespielt.
     import app.main as main_mod
 
     def scheitert():
@@ -652,15 +716,50 @@ def test_scheiternde_light_migrations_nach_gelungenem_restore_kein_500(client, s
 
     monkeypatch.setattr(main_mod, "_run_light_migrations", scheitert)
     r = _restore(client, stand["zip_a"])
-    assert r.status_code == 200, r.text
-    assert r.json()["hinweis"] and "neu starten" in r.json()["hinweis"]
+    assert r.status_code == 500, r.text
+    assert "eingespielt" in r.json()["detail"] and "neu starten" in r.json()["detail"]
     assert client.get(f"/api/v1/cards/{stand['karte_b']}").status_code == 404, "Restore wurde nicht eingespielt"
 
 
-def test_erfolgreiches_restore_ohne_hinweis(client, stand):
-    r = _restore(client, stand["zip_a"])
-    assert r.status_code == 200, r.text
-    assert r.json()["hinweis"] is None
+def test_doppeltes_ziel_im_zip_gibt_400(client, stand):
+    # #136 NA1: ein umbenannter Rest neben einem gleichnamigen echten Ordner —
+    # vorher überschrieb der spätere Eintrag den früheren still (gemessen).
+    hexa = "c" * 32
+    zip_bytes = _umbauen(stand["zip_a"], extra=[(f"images/.restore-alt-{hexa}/a.jpg", b"REST"),
+                                                (f"images/restore-alt-{hexa}/a.jpg", b"ECHT")])
+    r = _restore(client, zip_bytes)
+    assert r.status_code == 400, r.text
+    _stand_b_unveraendert(client, stand["karte_b"])
+
+
+def _pfad_mit_laenge(gesamt_bytes: int) -> str:
+    """Relativer Bildpfad, der zusammen mit dem Zwischenordner genau `gesamt_bytes` lang ist."""
+    import os
+
+    praefix = len(os.fsencode(_bilder() / (".restore-neu-" + "0" * 32))) + 1  # +1 für den Trenner
+    rest = gesamt_bytes - praefix
+    teile = []
+    while rest > 255:
+        teile.append("p" * 200)
+        rest -= 201
+    teile.append("q" * rest)
+    return "/".join(teile)
+
+
+def test_path_max_grenze_genau(client, stand):
+    # Mutationsprobe #136: `>=` → `>` blieb grün. 4095 Bytes (PATH_MAX minus
+    # Nullbyte) gehen, 4096 nicht.
+    import shutil
+
+    lang_ok = _pfad_mit_laenge(4095)
+    r = _restore(client, _umbauen(stand["zip_a"], extra=[(f"images/{lang_ok}", b"x")]))
+    try:
+        assert r.status_code == 200, r.text
+    finally:
+        shutil.rmtree(_bilder() / lang_ok.split("/")[0], ignore_errors=True)
+    lang_zu = _pfad_mit_laenge(4096)
+    r = _restore(client, _umbauen(stand["zip_a"], extra=[(f"images/{lang_zu}", b"x")]))
+    assert r.status_code == 400, r.text
 
 
 @pytest.mark.parametrize("feld, wert", [("wert_eur", 1e20), ("kartenname", {"ist": "ein Objekt"})],

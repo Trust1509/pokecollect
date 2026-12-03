@@ -322,17 +322,25 @@ def _sequenzen_merken() -> dict[str, tuple[str, str, int, bool]]:
     return stand
 
 
-def _sequenzen_zuruecksetzen(stand: dict[str, tuple[str, str, int, bool]]) -> None:
+def _sequenzen_zuruecksetzen(stand: dict[str, tuple[str, str, int, bool]]) -> bool:
     """
     Nach einem zurückgerollten Restore: jede Sequenz GENAU auf ihren Stand von
     vorher (#136) — nicht auf MAX(id), das hätte eine Sequenz, die über MAX
     stand (gelöschte neueste Karte), zurückgedreht und IDs wiederverwendet.
-    Nie unter MAX(id): Hat in der Zwischenzeit doch jemand eingefügt, gewinnt
-    MAX. Ein Fehler hier wird geloggt; der ursprüngliche soll durchkommen.
+    Nie unter MAX(id): Hat in der Zwischenzeit jemand eingefügt, gewinnt MAX.
+
+    Je Sequenz eine eigene Transaktion mit `LOCK TABLE … SHARE ROW EXCLUSIVE`
+    (#136 NA1): Das wartet auf noch offene Einfügungen und hält neue fern,
+    bis setval gesetzt ist — sonst sähe MAX eine parallel eingefügte, noch
+    nicht bestätigte Zeile nicht (vom Blindprüfer gemessen). Ein Fehler an
+    EINER Sequenz hält die übrigen nicht auf. Liefert False, wenn mindestens
+    eine nicht zurückgesetzt werden konnte (Aufrufer meldet das ehrlich).
     """
-    try:
-        with engine.begin() as conn:
-            for seq, (tabelle, spalte, letzter, gerufen) in stand.items():
+    alle_gut = True
+    for seq, (tabelle, spalte, letzter, gerufen) in stand.items():
+        try:
+            with engine.begin() as conn:
+                conn.execute(text(f"LOCK TABLE {tabelle} IN SHARE ROW EXCLUSIVE MODE"))
                 hoechste = conn.execute(text(f"SELECT MAX({spalte}) FROM {tabelle}")).scalar()
                 # Nächster Wert wäre letzter+1 (gerufen) bzw. letzter (nicht gerufen);
                 # er muss über MAX(id) liegen.
@@ -341,8 +349,10 @@ def _sequenzen_zuruecksetzen(stand: dict[str, tuple[str, str, int, bool]]) -> No
                     letzter, gerufen = int(hoechste), True
                 conn.execute(text("SELECT setval(CAST(:s AS regclass), :v, :c)"),
                              {"s": seq, "v": letzter, "c": gerufen})
-    except Exception:  # noqa: BLE001
-        logger.error("Restore: Sequenzen ließen sich nach dem Rückrollen nicht zurücksetzen", exc_info=True)
+        except Exception:  # noqa: BLE001
+            alle_gut = False
+            logger.error("Restore: Sequenz %s ließ sich nach dem Rückrollen nicht zurücksetzen", seq, exc_info=True)
+    return alle_gut
 
 
 def _lese_eintrag(zf: zipfile.ZipFile, info: zipfile.ZipInfo, ziel=None) -> bytes | None:
@@ -401,7 +411,14 @@ def _bild_eintraege(zf: zipfile.ZipFile) -> list[tuple[zipfile.ZipInfo, tuple[st
             # und sichtbar („restore-alt-…"), blockieren aber nichts.
             teile = (teile[0][1:],) + teile[1:]
         eintraege.append((info, teile))
-    dateien = {teile for _, teile in eintraege}
+    ziele = [teile for _, teile in eintraege]
+    dateien = set(ziele)
+    if len(dateien) != len(ziele):
+        # #136 NA1: zwei Einträge mit demselben Ziel (z. B. ein umbenannter Rest
+        # neben einem gleichnamigen echten Ordner, oder „images//x" neben
+        # „images/x") — der spätere überschriebe den früheren still.
+        doppelt = next(t for t in ziele if ziele.count(t) > 1)
+        raise HTTPException(status_code=400, detail=f"ZIP enthält images/{'/'.join(doppelt)} mehrfach")
     ordner = {teile[:i] for _, teile in eintraege for i in range(1, len(teile))}
     konflikt = dateien & ordner
     if konflikt:
@@ -663,10 +680,21 @@ async def restore(file: UploadFile = File(...), confirm: str = Form("")):
                     if zwischen.exists():
                         logger.error("Restore: Zwischenordner %s ließ sich nicht entfernen — "
                                      "weitere Restores verweigern, bis er weg ist.", zwischen)
+                sequenzen_gut = True
                 if tabellen_begonnen:
                     # setval ist nicht transaktional: auch ein Fehler MITTEN in der
                     # setval-Schleife ließe sonst verstellte Sequenzen zurück (#136).
-                    _sequenzen_zuruecksetzen(sequenzen_vorher)
+                    sequenzen_gut = _sequenzen_zuruecksetzen(sequenzen_vorher)
+                if zurueck and not sequenzen_gut:
+                    # #136 NA1: „Es wurde nichts geändert" wäre falsch — ID-Zähler
+                    # stehen womöglich auf dem Stand des Backups.
+                    raise HTTPException(
+                        status_code=500,
+                        detail=(
+                            "Restore abgebrochen; die Daten sind im alten Stand, aber die ID-Zähler ließen "
+                            "sich nicht vollständig zurücksetzen. Bitte die App neu starten und das Log prüfen."
+                        ),
+                    ) from exc
                 if not zurueck:
                     # Die ursprüngliche Antwort sagte womöglich „Es wurde nichts
                     # geändert" — das stimmt dann nicht mehr. Ehrlich melden; die
@@ -690,14 +718,21 @@ async def restore(file: UploadFile = File(...), confirm: str = Form("")):
     # Neustart (Panel-Fund v1.8.0). Lokaler Import: main importiert die Router,
     # ein Top-Level-Import wäre zirkulär.
     from app.main import _run_light_migrations
-    hinweis = None
     try:
         _run_light_migrations()
-    except Exception:  # noqa: BLE001 — #136: der Restore IST durch; kein 500 dafür
-        logger.error("Restore eingespielt, aber die Light-Migrations scheiterten — sie laufen beim "
-                     "nächsten Neustart erneut.", exc_info=True)
-        hinweis = ("Backup eingespielt, aber die Anpassung an die aktuelle Version ist gescheitert. "
-                   "Bitte die App neu starten; Einzelheiten stehen im Log.")
+    except Exception as exc:  # noqa: BLE001
+        # #136 NA1: Der Restore IST eingespielt — aber ohne die Anpassung kann die
+        # App falsch arbeiten (Alt-Semantik) oder beim nächsten Start scheitern.
+        # Ein ehrlicher 500 mit klarer Meldung, kein stilles 200: Die Oberfläche
+        # zeigt bei 200 nur „erfolgreich" (Blind- und Fremdprüfer).
+        logger.error("Restore eingespielt, aber die Light-Migrations scheiterten.", exc_info=True)
+        raise HTTPException(
+            status_code=500,
+            detail=(
+                "Backup eingespielt, aber die Anpassung an die aktuelle Version ist gescheitert. "
+                "Bitte die App neu starten und das Log prüfen, bevor weitergearbeitet wird."
+            ),
+        ) from exc
 
     logger.info("Restore eingespielt: %s Tabellen, %d Bilder (Backup-App-Version %s)",
                 len(counts), images, payload.get("app_version"))
@@ -706,5 +741,4 @@ async def restore(file: UploadFile = File(...), confirm: str = Form("")):
         "backup_app_version": payload.get("app_version"),
         "restored": counts,
         "images": images,
-        "hinweis": hinweis,
     }
