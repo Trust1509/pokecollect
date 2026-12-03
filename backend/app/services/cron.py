@@ -15,6 +15,7 @@ from app.database import SessionLocal, run_with_session
 from app.models.card import PokemonCard
 from app.models.setting import AppSetting
 from app.services.pricing import refresh_prices_for_cards, refresh_sealed_prices
+from app.services.zahlen import ascii_ganzzahl
 
 log = logging.getLogger(__name__)
 scheduler = AsyncIOScheduler()
@@ -95,11 +96,13 @@ def _price_update_hour(db: Session) -> int:
     """Stunde aus dem Setting price_update_hour (0–23), Default 3."""
     try:
         row = db.get(AppSetting, "price_update_hour")
-        if row and row.value and row.value.strip().isdigit():
-            return min(23, max(0, int(row.value.strip())))
     except Exception as exc:  # DB evtl. noch nicht bereit → Default nutzen
         log.warning("price_update_hour nicht lesbar (%s) – nutze 03:00.", exc)
-    return 3
+        return 3
+    # #124/#134: Ein unlesbarer WERT (z. B. „²" aus einem alten Auszug) ist kein
+    # DB-Fehler — er fällt still auf 3 Uhr, statt durch den Fang oben zu laufen.
+    stunde = ascii_ganzzahl(row.value.strip()) if row and row.value else None
+    return 3 if stunde is None else min(23, stunde)
 
 
 async def _price_update_job():

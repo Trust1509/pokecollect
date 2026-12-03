@@ -16,7 +16,7 @@ Kein DB-Zugriff, keine Netzaufrufe — reine Funktionen.
 
 from decimal import Decimal
 
-from hypothesis import assume, given, settings as hyp_settings, strategies as st
+from hypothesis import assume, example, given, settings as hyp_settings, strategies as st
 
 from app.schemas._validators import reject_control_chars, strip_control_chars
 from app.services.fx import _parse_rate
@@ -148,6 +148,12 @@ def test_wertebereich_haelt_die_datenbankgrenze(preis):
 # ── Parser: dürfen an keiner Eingabe abstürzen ──────────────────────────────
 
 @given(text=texte)
+# #124: Hypothesis zog diese Fälle nur gelegentlich (Gates sporadisch rot) —
+# als feste Beispiele laufen sie jedes Mal.
+@example(text="1¹/165")
+@example(text="/²")
+@example(text="1/①")
+@example(text="1/" + "9" * 4301)
 def test_kartennummer_parser_stuerzt_nie_ab(text):
     lid = local_id_from_card_nr(text)
     assert lid is None or isinstance(lid, str)
