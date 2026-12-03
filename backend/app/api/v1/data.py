@@ -19,7 +19,9 @@ import logging
 import os
 import shutil
 import tempfile
+import uuid
 import zipfile
+import zlib
 from datetime import date, datetime
 from decimal import Decimal
 from pathlib import Path, PurePosixPath
@@ -27,6 +29,7 @@ from pathlib import Path, PurePosixPath
 from fastapi import APIRouter, File, Form, HTTPException, UploadFile
 from fastapi.responses import FileResponse, StreamingResponse
 from sqlalchemy import Integer, text
+from sqlalchemy.exc import SQLAlchemyError
 from starlette.background import BackgroundTask
 
 from app.config import settings
@@ -44,6 +47,15 @@ router = APIRouter(prefix="/data", tags=["data"])
 BACKUP_FORMAT = 1
 RESTORE_MAX_BYTES = 500 * 1024 * 1024  # 500 MB
 RESTORE_CONFIRM = "JA_WIRKLICH"
+
+# #129: Zwischen- und Alt-Ordner des Restore liegen IM Bildordner (gleiches
+# Dateisystem → rename atomar). Das Backup lässt sie aus, falls ein
+# abgebrochener Lauf einen zurückgelassen hat.
+_RESTORE_PRAEFIX = ".restore-"
+_ZIP_VERSCHLUESSELT = 0x1  # Bit 0 der Allzweck-Flags (APPNOTE 4.4.4)
+# Lesefehler eines ZIP-Eintrags (siehe _lese_eintrag). RuntimeError: zipfile
+# meldet so einen verschlüsselten Eintrag ohne Passwort.
+_ZIP_LESEFEHLER = (zipfile.BadZipFile, zlib.error, EOFError, RuntimeError, NotImplementedError)
 
 
 # ── Hilfen ────────────────────────────────────────────────────────────────────
@@ -159,6 +171,9 @@ def backup():
                         # geholt, und ihre Namen hängen am JWT-Geheimnis.
                         if rel.startswith(f"{bild_spiegel.UNTERORDNER}/"):
                             continue
+                        # #129: Reste eines abgebrochenen Restore sind kein Bestand.
+                        if rel.startswith(_RESTORE_PRAEFIX):
+                            continue
                         zf.write(p, arcname=f"images/{rel}")
         tmp.close()
     except Exception:
@@ -254,30 +269,117 @@ def _restore_tables(payload: dict) -> dict[str, int]:
     return counts
 
 
-def _restore_images(zf: zipfile.ZipFile) -> int:
-    """images/-Ordner leeren und aus dem ZIP zurückschreiben (Traversal-sicher)."""
-    images_dir = Path(settings.images_dir)
-    images_dir.mkdir(parents=True, exist_ok=True)
-    for child in images_dir.iterdir():
-        if child.is_dir():
-            shutil.rmtree(child)
-        else:
-            child.unlink()
+def _lese_eintrag(zf: zipfile.ZipFile, info: zipfile.ZipInfo, ziel=None) -> bytes | None:
+    """
+    Einen ZIP-Eintrag vollständig lesen (#129) — in den Speicher oder, mit
+    `ziel`, blockweise in eine offene Datei. Jeder LESEfehler wird 400: falsche
+    Prüfsumme (BadZipFile „Bad CRC-32"), kaputter Datenstrom (zlib.error,
+    EOFError), Verschlüsselung (RuntimeError), unbekannte Kompression
+    (NotImplementedError). Ein SCHREIBfehler (`ziel.write`, z. B. volle Platte)
+    bleibt bewusst ungefangen: Das ist kein kaputtes Backup, sondern ein Problem
+    des Servers.
+    """
+    if info.flag_bits & _ZIP_VERSCHLUESSELT:
+        raise HTTPException(status_code=400, detail=f"Verschlüsselter Eintrag im ZIP: {info.filename}")
+    teile = []
+    try:
+        with zf.open(info) as src:
+            while True:
+                try:
+                    block = src.read(1024 * 1024)
+                except _ZIP_LESEFEHLER:
+                    raise HTTPException(status_code=400, detail=f"Eintrag im ZIP ist beschädigt: {info.filename}")
+                if not block:
+                    break
+                if ziel is None:
+                    teile.append(block)
+                else:
+                    ziel.write(block)
+    except _ZIP_LESEFEHLER:
+        # zf.open selbst (lokaler Kopf kaputt, Verschlüsselung, Kompression)
+        raise HTTPException(status_code=400, detail=f"Eintrag im ZIP ist beschädigt: {info.filename}")
+    return b"".join(teile) if ziel is None else None
 
-    written = 0
+
+def _bild_eintraege(zf: zipfile.ZipFile) -> list[tuple[zipfile.ZipInfo, tuple[str, ...]]]:
+    """
+    Alle Bild-Einträge prüfen, BEVOR irgendetwas geschrieben wird (#129):
+    Pfad (kein absoluter Pfad, kein „..", kein leerer Teil) und keine Datei,
+    die zugleich Ordner eines anderen Eintrags wäre. Liefert (Eintrag, Pfadteile).
+    """
+    eintraege: list[tuple[zipfile.ZipInfo, tuple[str, ...]]] = []
     for info in zf.infolist():
         name = info.filename
         if info.is_dir() or not name.startswith("images/"):
             continue
         rel = PurePosixPath(name).relative_to("images")
-        if rel.is_absolute() or ".." in rel.parts:
+        teile = rel.parts
+        if not teile or rel.is_absolute() or any(t in ("", ".", "..") for t in teile):
             raise HTTPException(status_code=400, detail=f"Unsicherer Pfad im ZIP: {name}")
-        target = images_dir.joinpath(*rel.parts)
-        target.parent.mkdir(parents=True, exist_ok=True)
-        with zf.open(info) as src, open(target, "wb") as dst:
-            shutil.copyfileobj(src, dst)
-        written += 1
-    return written
+        eintraege.append((info, teile))
+    dateien = {teile for _, teile in eintraege}
+    ordner = {teile[:i] for _, teile in eintraege for i in range(1, len(teile))}
+    konflikt = dateien & ordner
+    if konflikt:
+        beispiel = "/".join(sorted(konflikt)[0])
+        raise HTTPException(status_code=400, detail=f"ZIP enthält images/{beispiel} als Datei und als Ordner")
+    return eintraege
+
+
+def _bilder_bereitstellen(zf: zipfile.ZipFile, eintraege, zwischen: Path) -> int:
+    """
+    Alle Bilder vollständig in den Zwischenordner lesen (#129). Erst wenn jeder
+    Eintrag lesbar war, wird irgendetwas Bestehendes angefasst. Bei einem Fehler
+    räumt der Aufrufer den Zwischenordner ab.
+    """
+    for info, teile in eintraege:
+        ziel = zwischen.joinpath(*teile)
+        ziel.parent.mkdir(parents=True, exist_ok=True)
+        with open(ziel, "wb") as dst:
+            _lese_eintrag(zf, info, ziel=dst)
+    return len(eintraege)
+
+
+def _bilder_tauschen(images_dir: Path, zwischen: Path, token: str) -> None:
+    """
+    Bestand gegen den Zwischenordner tauschen (#129). Alles Bisherige (auch die
+    Ablage des Bild-Spiegels und Reste abgebrochener Läufe) wandert zuerst in
+    einen Alt-Ordner, dann rückt der Inhalt des Zwischenordners nach oben, dann
+    wird der Alt-Ordner gelöscht. Beide Ordner liegen IM Bildordner — er kann ein
+    eingehängtes Volume sein, das sich selbst nicht umbenennen lässt; innerhalb
+    desselben Dateisystems ist jedes rename atomar.
+
+    GRENZE: Scheitert ein rename mittendrin (Rechte, Platte), ist die Datenbank
+    schon ersetzt und der Bildordner gemischt; der Alt-Ordner bleibt dann stehen
+    (nichts ist gelöscht) und der Fehler steht im Log.
+    """
+    alt = images_dir / f"{_RESTORE_PRAEFIX}alt-{token}"
+    alt.mkdir()
+    for kind in list(images_dir.iterdir()):
+        if kind.name in (zwischen.name, alt.name):
+            continue
+        kind.rename(alt / kind.name)
+    for kind in list(zwischen.iterdir()):
+        kind.rename(images_dir / kind.name)
+    zwischen.rmdir()
+    shutil.rmtree(alt, ignore_errors=True)
+
+
+def _tabellen_einspielen(payload: dict) -> dict[str, int]:
+    """
+    `_restore_tables` mit sauberer Ablehnung (#129): Passt das Backup nicht zur
+    Datenbank (doppelte Schlüssel, Werte außerhalb des Spaltentyps, verletzte
+    Fremdschlüssel), rollt die Transaktion zurück und die Antwort ist 400 —
+    nicht 500 und ohne Datenbank-Interna; die Einzelheit steht im Log.
+    """
+    try:
+        return _restore_tables(payload)
+    except SQLAlchemyError as exc:
+        logger.warning("Restore: Tabellen ließen sich nicht einspielen: %s", getattr(exc, "orig", exc))
+        raise HTTPException(
+            status_code=400,
+            detail="Backup passt nicht zur Datenbank — die Tabellen ließen sich nicht einspielen. Es wurde nichts geändert.",
+        ) from None
 
 
 @router.post("/restore")
@@ -313,11 +415,25 @@ async def restore(file: UploadFile = File(...), confirm: str = Form("")):
         with zf:
             if "data.json" not in zf.namelist():
                 raise HTTPException(status_code=400, detail="ZIP enthält keine data.json — kein PokéCollect-Backup")
-            payload = _validate_payload(zf.read("data.json"))
+            payload = _validate_payload(_lese_eintrag(zf, zf.getinfo("data.json")))
+            eintraege = _bild_eintraege(zf)
 
-            # Erst NACH kompletter Validierung destruktiv werden.
-            counts = _restore_tables(payload)
-            images = _restore_images(zf)
+            # #129: Reihenfolge — (1) alles prüfen und vollständig lesen, Bilder
+            # in einen Zwischenordner; (2) Tabellen in EINER Transaktion; (3)
+            # Bilder tauschen. Scheitert (1) oder (2), ist nichts Bestehendes
+            # angefasst und der Zwischenordner wird abgeräumt.
+            images_dir = Path(settings.images_dir)
+            images_dir.mkdir(parents=True, exist_ok=True)
+            token = uuid.uuid4().hex
+            zwischen = images_dir / f"{_RESTORE_PRAEFIX}neu-{token}"
+            zwischen.mkdir()
+            try:
+                images = _bilder_bereitstellen(zf, eintraege, zwischen)
+                counts = _tabellen_einspielen(payload)
+            except BaseException:
+                shutil.rmtree(zwischen, ignore_errors=True)
+                raise
+            _bilder_tauschen(images_dir, zwischen, token)
     finally:
         os.unlink(tmp.name)
 
