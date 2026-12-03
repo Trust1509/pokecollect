@@ -111,12 +111,14 @@ def test_scan_rejects_non_image_content_type(client, png_bytes):
 
 
 @pytest.fixture()
-def limit_roh(client):
-    """gemini_daily_limit ROH in die DB schreiben (wie ein Restore), danach genau zurück.
+def limit_roh(client, daily_limit_reached):
+    """gemini_daily_limit ROH in die DB schreiben (wie ein Restore), danach zurück.
 
-    Liefert eine Funktion, die schreibt UND den gespeicherten Rohwert zurückliest —
-    damit ein Test, dessen Schreiben ins Leere ginge, nicht grün bleiben kann
-    (Blindprüfer #139: eine No-op-Fassung des Fixtures ließ beide Tests grün).
+    Hängt AUSDRÜCKLICH an daily_limit_reached: So baut pytest dieses Fixture
+    immer danach auf und davor ab — unabhängig von der Reihenfolge der
+    Testparameter (Blindprüfer #139 NA1: vertauscht blieb Limit 1 stehen).
+    Ob der Wert ankam, belegt jeder Test über GET /settings (eine andere
+    Session); das Zurücklesen hier fängt nur ein fehlgeschlagenes Schreiben.
     """
     from app.models.setting import AppSetting
 
@@ -154,16 +156,28 @@ def limit_roh(client):
             db.close()
 
 
-# Beide Fälle starten bei „Limit 1 über die API, heute 1 Anfrage" (= erreicht).
-# Erst der ROHWERT ändert das Ergebnis — ohne ihn bliebe Gemini gesperrt.
-# daily_limit_reached setzt danach auch den Tageszähler zurück (inkl. der
-# Buchung dieses Scans).
+# Die drei Fälle starten bei „Limit 1 über die API, heute 1 Anfrage" (= erreicht);
+# der dritte stellt das Limit vorher über die API auf 0. Erst der ROHWERT
+# entscheidet das Ergebnis. daily_limit_reached setzt danach auch den
+# Tageszähler zurück (inkl. der Buchung dieses Scans).
 
 
-def test_scan_mit_unlesbarem_limit_laeuft_ueber_gemini(client, gemini_calls, daily_limit_reached, limit_roh,
-                                                       png_bytes):
+def _tageszaehler_setzen(anfragen: int) -> None:
+    db = SessionLocal()
+    try:
+        row = db.get(GeminiUsage, _today())
+        row.requests = anfragen
+        db.commit()
+    finally:
+        db.close()
+
+
+def test_scan_mit_unlesbarem_limit_laeuft_ueber_gemini(client, gemini_calls, limit_roh, png_bytes):
     # #124/#139: vorher warf int("²") in _gemini_limit_reached → jeder Scan 500.
-    # Unlesbar = 0 = unbegrenzt, wie die Einstellungsseite es anzeigt.
+    # Unlesbar = 0 = UNBEGRENZT, wie die Einstellungsseite es anzeigt. Ein sehr
+    # hoher Tageszähler trennt „unbegrenzt" von „irgendein Ersatz-Limit"
+    # (Blindprüfer #139 NA1: Ersatzwert 1500 oder „or 5" blieb sonst grün).
+    _tageszaehler_setzen(10**6)
     limit_roh("²")
     assert client.get("/api/v1/settings").json()["gemini_daily_limit"] == 0
     r = client.post("/api/v1/scan", files={"file": ("scan.png", png_bytes, "image/png")})
@@ -172,7 +186,7 @@ def test_scan_mit_unlesbarem_limit_laeuft_ueber_gemini(client, gemini_calls, dai
     assert r.json()["limit_erreicht"] is False
 
 
-def test_scan_setzt_das_limit_durch_das_die_seite_anzeigt(client, gemini_calls, daily_limit_reached, limit_roh,
+def test_scan_setzt_das_limit_durch_das_die_seite_anzeigt(client, gemini_calls, limit_roh,
                                                            png_bytes):
     # „+2" zeigt die Einstellungsseite als 2 an — die Durchsetzung muss dasselbe
     # lesen: bei 1 Anfrage heute ist das Limit 2 NICHT erreicht (#139 Punkt 1).
@@ -184,7 +198,7 @@ def test_scan_setzt_das_limit_durch_das_die_seite_anzeigt(client, gemini_calls, 
     assert r.json()["limit_erreicht"] is False
 
 
-def test_scan_sperrt_mit_dem_rohwert_den_die_seite_anzeigt(client, gemini_calls, daily_limit_reached, limit_roh,
+def test_scan_sperrt_mit_dem_rohwert_den_die_seite_anzeigt(client, gemini_calls, limit_roh,
                                                             png_bytes):
     # Gegenrichtung: über die API unbegrenzt (0), heute 1 Anfrage; erst der
     # Rohwert „+1" SPERRT. Liest die Durchsetzung „+1" anders als die Seite
