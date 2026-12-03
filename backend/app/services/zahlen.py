@@ -14,7 +14,10 @@ Dezimalziffern besteht (`str.isdecimal()`) und in den erlaubten Bereich passt;
 alles andere ist `None`.
 """
 
+import logging
 from typing import Optional
+
+log = logging.getLogger(__name__)
 
 # Größter Wert einer PostgreSQL-Spalte vom Typ integer (int4).
 INT4_MAX = 2**31 - 1
@@ -36,3 +39,20 @@ def ganzzahl_aus_text(text: Optional[str], max_wert: Optional[int] = None) -> Op
     if max_wert is not None and wert > max_wert:
         return None
     return wert
+
+
+def einstellung_als_zahl(value, default: int) -> int:
+    """
+    Zahl aus einer Einstellung (Tabelle `app_settings`, alles Text) — EINE
+    Leseroutine für alle Leser desselben Werts (#124 NA2; vorher
+    `settings.py::_int_or`, #55). Liest wie `int(str(value).strip())`, also
+    auch Vorzeichen und Unterstriche („+25", „1_000"), wie die Einstellungsseite
+    sie schon immer anzeigte; unlesbare Werte (Restore eines Alt-Backups,
+    manueller DB-Eingriff: „None", „²", über 4300 Stellen) fallen mit Warnung
+    auf den Default zurück, statt einen 500 auszulösen.
+    """
+    try:
+        return int(str(value).strip())
+    except (TypeError, ValueError):
+        log.warning("Einstellung unlesbar (%r) – nutze Default %s", str(value)[:40], default)
+        return default

@@ -32,7 +32,7 @@ from app.services.scan import crop_hints, gemini, model_catalog, ocr, vlm
 from app.services.scan.rate_window import gemini_rate
 from app.services.scan.resolver import resolve_one, resolve_reads
 from app.services.tcgdex import is_allowed_image_url
-from app.services.zahlen import ganzzahl_aus_text
+from app.services.zahlen import einstellung_als_zahl
 
 log = logging.getLogger(__name__)
 router = APIRouter(prefix="/scan", tags=["scan"])
@@ -99,12 +99,15 @@ def _today_utc() -> str:
 
 def gemini_tageslimit(db: Session) -> int:
     """
-    Setting gemini_daily_limit als Zahl; 0 = unbegrenzt. #124: Ein unlesbarer
-    Wert („²", „abc", über 4300 Stellen — etwa aus dem Restore eines
-    Alt-Backups) ist 0, wie ihn die Einstellungsseite anzeigt
-    (`settings.py::_int_or`). Vorher: `int()` warf, jeder Scan gab 500.
+    Setting gemini_daily_limit als Zahl; 0 oder negativ = unbegrenzt. #124:
+    Gelesen mit DERSELBEN Routine wie die Einstellungsseite
+    (`zahlen.einstellung_als_zahl`, auch „+25" → 25). Ein unlesbarer Wert
+    („²", „abc", über 4300 Stellen — etwa aus dem Restore eines Alt-Backups)
+    ist 0, wie die Seite ihn anzeigt, mit Warnung im Log. Vorher: `int()`
+    warf, jeder Scan gab 500. Negative Werte zeigt die Seite an, hier wirken
+    sie wie 0 (unbegrenzt) — wie schon vorher.
     """
-    return ganzzahl_aus_text(_setting(db, "gemini_daily_limit", "0").strip()) or 0
+    return max(0, einstellung_als_zahl(_setting(db, "gemini_daily_limit", "0"), 0))
 
 
 def _gemini_limit_reached(db: Session) -> bool:

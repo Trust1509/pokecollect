@@ -130,7 +130,7 @@ def test_preis_stunde_db_nicht_bereit_ist_3_mit_warnung(caplog):
 # ── Scan: Tageslimit für Gemini ──────────────────────────────────────────────
 
 
-@pytest.mark.parametrize("wert, erwartet", [("0", 0), ("25", 25), (" 25 ", 25), ("²", 0), ("abc", 0), ("-5", 0),
+@pytest.mark.parametrize("wert, erwartet", [("0", 0), ("25", 25), (" 25 ", 25), ("+25", 25), ("1_000", 1000), ("²", 0), ("abc", 0), ("-5", 0),
                                             (UEBER_STELLENGRENZE, 0), ("", 0)])
 def test_gemini_tageslimit_wirft_nie(wert, erwartet):
     # Vorher int(...) ohne Fang: ein Wert aus einem Alt-Backup gab 500 bei jedem
@@ -219,3 +219,45 @@ from hypothesis import given, strategies as st  # noqa: E402
 def test_num_bleibt_immer_im_spaltenbereich(text):
     wert = _num(text)
     assert wert is None or (isinstance(wert, int) and 0 <= wert <= INT4_MAX)
+
+
+# ── Verdrahtung: Scan-Route und Einstellungsseite lesen denselben Wert ───────
+
+
+@pytest.mark.parametrize("roh, rpd_ueberschrieben, seite", [("²", None, 0), ("+25", 25, 25), ("1_000", 1000, 1000),
+                                                             ("-5", None, -5), (UEBER_STELLENGRENZE, None, 0)])
+def test_scan_usage_und_einstellungen_mit_wert_aus_alt_backup(client, roh, rpd_ueberschrieben, seite):
+    # NA2 (Blindprüfer): Der Helfer allein war getestet, die beiden Aufrufstellen
+    # in scan.py nicht — ein Rückbau auf int(...) blieb grün. Hier geht der Wert
+    # über die Datenbank in die echten Routen, wie nach einem Restore.
+    from app.database import SessionLocal
+    from app.models.setting import AppSetting
+
+    def setzen(wert):
+        db = SessionLocal()
+        try:
+            row = db.get(AppSetting, "gemini_daily_limit")
+            alt = row.value if row else None
+            if row:
+                row.value = wert
+            else:
+                db.add(AppSetting(key="gemini_daily_limit", value=wert))
+            db.commit()
+            return alt
+        finally:
+            db.close()
+
+    alt = setzen(roh)
+    try:
+        ohne = client.get("/api/v1/scan/usage")
+        assert ohne.status_code == 200, ohne.text  # vorher: 500 bei „²"
+        r = client.get("/api/v1/settings")
+        assert r.status_code == 200, r.text
+        assert r.json()["gemini_daily_limit"] == seite
+        rpd = ohne.json()["limits"]["rpd"]
+        if rpd_ueberschrieben is None:
+            assert rpd != rpd_ueberschrieben and rpd > 0, "Freikontingent statt Überschreibung erwartet"
+        else:
+            assert rpd == rpd_ueberschrieben, "Scan setzt einen anderen Wert durch, als die Seite anzeigt"
+    finally:
+        setzen(alt if alt is not None else "0")

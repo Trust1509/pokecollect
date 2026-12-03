@@ -8,6 +8,7 @@ from sqlalchemy.orm import Session
 from app.database import get_db
 from app.models.setting import AppSetting
 from app.schemas.setting import DEFAULTS, SECRET_KEYS, PasswordChange, SettingsResponse, SettingsUpdate
+from app.services.zahlen import einstellung_als_zahl
 
 log = logging.getLogger(__name__)
 router = APIRouter(prefix="/settings", tags=["settings"])
@@ -33,12 +34,10 @@ def _int_or(value: str, default: int) -> int:
     zurück (#55). Die Tabelle hält alles als Text; lag dort je Müll (Restore
     eines Alt-Backups, manueller DB-Eingriff, ein früherer 500er-Pfad), starb
     sonst JEDER Settings-Aufruf inklusive der Einstellungs-Seite.
+    Seit #124 NA2 dieselbe Routine wie der Scan (`zahlen.einstellung_als_zahl`),
+    damit Seite und Durchsetzung denselben Wert lesen.
     """
-    try:
-        return int(str(value).strip())
-    except (TypeError, ValueError):
-        log.warning("Einstellung unlesbar (%r) – nutze Default %s", value, default)
-        return default
+    return einstellung_als_zahl(value, default)
 
 
 def _mask(value: str) -> str:
