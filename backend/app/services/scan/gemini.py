@@ -127,8 +127,9 @@ def _parse_erfolg(resp) -> GeminiResult:
 
     # Erfolgreicher (kontingentierter) Call → Tokens an den Aufrufer melden
     try:
-        tokens = int(data.get("usageMetadata", {}).get("totalTokenCount", 0) or 0)
-    except (TypeError, ValueError, AttributeError):
+        # #138: gemeinsamer Leser — inf/nan/riesig/negativ → 0, nie OverflowError.
+        tokens = vlm.token_zahl(data.get("usageMetadata", {}).get("totalTokenCount", 0))
+    except AttributeError:  # usageMetadata ist kein Objekt
         tokens = 0
 
     try:

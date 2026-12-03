@@ -1,0 +1,118 @@
+"""
+#138: Zahlen aus dem JSON eines Sprachmodells dürfen den Scan nie mit 500
+abbrechen. `json.loads` macht aus `1e999` und `Infinity` ein `inf`, aus `NaN`
+ein `nan`, und eine ganze Zahl mit über 308 Stellen bleibt ein Python-int —
+`int(inf)` und `float(10**400)` werfen OverflowError, der nicht gefangen war.
+Nicht endliche Werte, die durchrutschen, landen als „Infinity" in der
+JSON-Antwort, die der Browser nicht lesen kann.
+
+Erwartet: Feld verwerfen (Position → Reihenfolge, Konfidenz/Box/Ecken → None,
+Tokens → 0), die Lesung selbst bleibt. Rein, ohne Netz; Antworten erfunden.
+"""
+
+import json
+import math
+
+import pytest
+
+from app.services.scan import gemini, vlm
+from app.services.zahlen import INT4_MAX
+
+RIESIG = 10**400          # Python-int, float() wirft OverflowError
+UNENDLICH = json.loads("1e999")
+NAN = json.loads("NaN")
+UNENDLICH_LITERAL = json.loads("Infinity")
+
+
+class FakeResp:
+    def __init__(self, status_code, json_data=None, text=""):
+        self.status_code = status_code
+        self._json = json_data
+        self.text = text
+
+    def json(self):
+        return self._json
+
+
+def _endlich_oder_none(x):
+    return x is None or (isinstance(x, (int, float)) and math.isfinite(x))
+
+
+def _lesung(**felder):
+    reads = vlm.reads_from_json([{"name": "Pikachu", "number": "025/165", **felder}])
+    assert reads is not None and len(reads) == 1, "die Lesung selbst muss bleiben"
+    return reads[0]
+
+
+@pytest.mark.parametrize("wert", [UNENDLICH, UNENDLICH_LITERAL, -UNENDLICH, NAN, RIESIG, -3, INT4_MAX + 1])
+def test_position_unlesbar_wird_reihenfolge(wert):
+    assert _lesung(position=wert).position == 0
+
+
+@pytest.mark.parametrize("wert", [UNENDLICH, NAN, RIESIG, -UNENDLICH])
+def test_konfidenz_unlesbar_wird_none(wert):
+    assert _lesung(confidence=wert).confidence is None
+
+
+@pytest.mark.parametrize("box", [[100, 200, 300, UNENDLICH], [100, 200, 300, RIESIG], [NAN, 200, 300, 400]])
+def test_box_2d_unlesbar_wird_none(box):
+    assert _lesung(box_2d=box).bbox is None
+
+
+@pytest.mark.parametrize("box", [[0.1, 0.1, 0.2, UNENDLICH], [0.1, 0.1, 0.2, RIESIG], [NAN, 0.1, 0.2, 0.2]])
+def test_bbox_unlesbar_wird_none(box):
+    assert _lesung(bbox=box).bbox is None
+
+
+@pytest.mark.parametrize("ecke", [[UNENDLICH, 0.5], [RIESIG, 0.5], [0.5, NAN]])
+def test_ecken_unlesbar_werden_none(ecke):
+    ecken = [[0.1, 0.1], [0.9, 0.1], [0.9, 0.9], ecke]
+    assert _lesung(corners=ecken).quad is None
+
+
+def test_gueltige_werte_bleiben_wie_vorher():
+    r = _lesung(position=3, confidence=0.87, box_2d=[100, 200, 300, 400],
+                corners=[[100, 100], [900, 100], [900, 900], [100, 900]])
+    assert r.position == 3 and r.confidence == 0.87
+    assert r.bbox == [0.2, 0.1, 0.2, 0.2]
+    assert r.quad == [[0.1, 0.1], [0.9, 0.1], [0.9, 0.9], [0.1, 0.9]]
+
+
+def test_keine_nicht_endliche_zahl_erreicht_die_antwort():
+    # Alles auf einmal: was die Lesung trägt, muss als JSON serialisierbar sein,
+    # ohne „Infinity"/„NaN" (allow_nan=False wirft sonst ValueError).
+    r = _lesung(position=UNENDLICH, confidence=NAN, box_2d=[1, 2, 3, UNENDLICH],
+                corners=[[0.1, 0.1], [0.9, 0.1], [0.9, 0.9], [UNENDLICH, 0.9]])
+    json.dumps(r.model_dump(), allow_nan=False)
+    assert all(_endlich_oder_none(x) for x in (r.position, r.confidence))
+
+
+# ── Token-Zähler: vlm (OpenAI-kompatibel) und Gemini ─────────────────────────
+
+
+@pytest.mark.parametrize("tokens, erwartet", [(42, 42), (0, 0), ("17", 17), (UNENDLICH, 0), (UNENDLICH_LITERAL, 0),
+                                              (NAN, 0), (RIESIG, 0), (-5, 0), (INT4_MAX + 1, 0), (INT4_MAX, INT4_MAX),
+                                              ("abc", 0), (None, 0)])
+def test_vlm_tokens_wirft_nie(tokens, erwartet):
+    body = {"choices": [{"message": {"content": '[{"name": "Pikachu"}]'}}], "usage": {"total_tokens": tokens}}
+    res = vlm.classify(FakeResp(200, body))
+    assert res.tokens == erwartet
+
+
+@pytest.mark.parametrize("tokens, erwartet", [(42, 42), (UNENDLICH, 0), (NAN, 0), (RIESIG, 0), (-5, 0),
+                                              (INT4_MAX + 1, 0)])
+def test_gemini_tokens_wirft_nie(tokens, erwartet):
+    body = {
+        "candidates": [{"content": {"parts": [{"text": '[{"name": "Pikachu"}]'}]}}],
+        "usageMetadata": {"totalTokenCount": tokens},
+    }
+    res = gemini._klassifiziere(FakeResp(200, body))
+    assert res.tokens == erwartet
+
+
+def test_vlm_ganze_antwort_mit_unendlichen_werten_liefert_lesung():
+    inhalt = '[{"name": "Pikachu", "position": 1e999, "confidence": 1e999, "box_2d": [1, 2, 3, 1e999]}]'
+    body = {"choices": [{"message": {"content": inhalt}}], "usage": {"total_tokens": 1e999}}
+    res = vlm.classify(FakeResp(200, body))
+    assert res.reads and res.reads[0].name == "Pikachu"
+    assert res.tokens == 0

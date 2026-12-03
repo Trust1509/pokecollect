@@ -24,6 +24,7 @@ import asyncio
 import base64
 import json
 import logging
+import math
 import re
 from dataclasses import dataclass
 from typing import Any, Optional
@@ -32,6 +33,7 @@ import httpx
 
 from app.schemas._validators import strip_control_chars
 from app.schemas.scan import ScanRawRead
+from app.services.zahlen import INT4_MAX
 
 log = logging.getLogger(__name__)
 
@@ -185,7 +187,7 @@ def reads_from_json(parsed: Any) -> Optional[list[ScanRawRead]]:
             set_code=_str(item.get("set_code")),
             number=_str(item.get("number")),
             language=_norm_lang(item.get("language")),
-            position=_int(item.get("position"), default=idx),
+            position=_position(item.get("position"), idx),
             confidence=_float(item.get("confidence")),
             bbox=_bbox(item),
             quad=_quad(item),
@@ -238,18 +240,51 @@ def _str(v) -> Optional[str]:
     return s or None
 
 
+# #138: Modell-JSON ist fremde Eingabe. json.loads macht aus 1e999/Infinity ein
+# inf und aus NaN ein nan; eine ganze Zahl mit über 308 Stellen bleibt int.
+# int(inf) und float(10**400) werfen OverflowError (war nicht gefangen → 500),
+# und ein durchgerutschtes inf/nan landete als „Infinity" in der JSON-Antwort.
+_ZAHL_FEHLER = (TypeError, ValueError, OverflowError)
+
+
 def _int(v, default=None) -> Optional[int]:
     try:
         return int(v)
-    except (TypeError, ValueError):
+    except _ZAHL_FEHLER:  # inf → OverflowError, nan → ValueError
         return default
 
 
 def _float(v) -> Optional[float]:
+    """Endliche Zahl oder None — nie inf/nan."""
     try:
-        return float(v)
-    except (TypeError, ValueError):
+        f = float(v)
+    except _ZAHL_FEHLER:
         return None
+    return f if math.isfinite(f) else None
+
+
+def _endliche_zahlen(raw) -> Optional[list[float]]:
+    """Alle Werte als endliche Zahlen, sonst None (ein einziger unlesbarer verwirft alle)."""
+    werte = [_float(v) for v in raw]
+    return None if any(w is None for w in werte) else werte
+
+
+def _position(v, reihenfolge: int) -> int:
+    """Slot-Index 0..int4; unlesbar, negativ oder riesig → Reihenfolge in der Antwort (#138)."""
+    p = _int(v, default=reihenfolge)
+    return p if 0 <= p <= INT4_MAX else reihenfolge
+
+
+def token_zahl(v) -> int:
+    """
+    Token-Zähler aus einer Modell-Antwort (#138), für OpenAI-kompatible und
+    Gemini-Antworten gemeinsam. Unlesbar, nicht endlich, negativ oder über
+    der int4-Spalte `gemini_usage.tokens` → 0: Der Aufruf wird trotzdem als
+    Anfrage gezählt, nur ohne Tokens (ein Wert über int4 ließe das Buchen
+    still scheitern, und die Anfrage zählte dann gar nicht gegen das Limit).
+    """
+    t = _int(v or 0, default=0)
+    return t if 0 <= t <= INT4_MAX else 0
 
 
 def _bbox(item: dict) -> Optional[list[float]]:
@@ -260,10 +295,10 @@ def _bbox(item: dict) -> Optional[list[float]]:
     """
     raw = item.get("box_2d")
     if isinstance(raw, (list, tuple)) and len(raw) == 4:
-        try:
-            ymin, xmin, ymax, xmax = (float(v) for v in raw)
-        except (TypeError, ValueError):
+        werte = _endliche_zahlen(raw)
+        if werte is None:
             return None
+        ymin, xmin, ymax, xmax = werte
         scale = 1000.0 if max(ymin, xmin, ymax, xmax) > 1.5 else 1.0
         x, y = xmin / scale, ymin / scale
         w, h = (xmax - xmin) / scale, (ymax - ymin) / scale
@@ -273,9 +308,8 @@ def _bbox(item: dict) -> Optional[list[float]]:
 
     raw = item.get("bbox")
     if isinstance(raw, (list, tuple)) and len(raw) == 4:
-        try:
-            box = [float(v) for v in raw]
-        except (TypeError, ValueError):
+        box = _endliche_zahlen(raw)
+        if box is None:
             return None
         if any(v > 1.5 for v in box):
             box = [v / 100.0 for v in box]
@@ -292,10 +326,10 @@ def _quad(item: dict) -> Optional[list[list[float]]]:
     for p in raw:
         if not isinstance(p, (list, tuple)) or len(p) != 2:
             return None
-        try:
-            pts.append([float(p[0]), float(p[1])])
-        except (TypeError, ValueError):
+        punkt = _endliche_zahlen(p)
+        if punkt is None:
             return None
+        pts.append(punkt)
     scale = 1000.0 if max(max(p) for p in pts) > 1.5 else 1.0
     return [[p[0] / scale, p[1] / scale] for p in pts]
 
@@ -412,8 +446,8 @@ def _parse_success(resp) -> ReaderResult:
         return ReaderResult(None, None, None)
 
     try:
-        tokens = int((data.get("usage") or {}).get("total_tokens", 0) or 0)
-    except (TypeError, ValueError, AttributeError):
+        tokens = token_zahl((data.get("usage") or {}).get("total_tokens", 0))
+    except AttributeError:  # usage ist kein Objekt
         tokens = 0
 
     # Manche OpenAI-kompatiblen Anbieter (v. a. OpenRouter) melden einen HARTEN
