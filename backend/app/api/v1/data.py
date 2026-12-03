@@ -12,6 +12,7 @@ teilen). Restore ist destruktiv und verlangt confirm="JA_WIRKLICH".
 """
 
 import codecs
+import collections
 import csv
 import io
 import json
@@ -68,6 +69,9 @@ _ZIP_LESEFEHLER = (
     zipfile.BadZipFile, zlib.error, lzma.LZMAError, OSError, EOFError, RuntimeError, NotImplementedError,
     UnicodeDecodeError,
 )
+# Höchstens so lange wartet das Zurücksetzen der Sequenzen auf eine Tabellensperre
+# (#136 NA2) — der Restore läuft synchron; länger stünde die ganze App.
+_SPERR_ZEITLIMIT = "5s"
 # Längster Name eines Pfadteils auf ext4/ZFS/btrfs (NAME_MAX), in Bytes.
 _NAME_MAX_BYTES = 255
 # Längster ganzer Pfad unter Linux (PATH_MAX, einschließlich Nullbyte), in Bytes (#136).
@@ -340,6 +344,11 @@ def _sequenzen_zuruecksetzen(stand: dict[str, tuple[str, str, int, bool]]) -> bo
     for seq, (tabelle, spalte, letzter, gerufen) in stand.items():
         try:
             with engine.begin() as conn:
+                # #136 NA2: nie unbegrenzt warten — restore läuft synchron auf der
+                # Ereignisschleife; ohne Zeitlimit hinge die ganze App (gemessen:
+                # /health stand, solange eine fremde Schreibsperre offen war).
+                # Ein Zeitüberschreiten zählt als gescheitert → ehrliche 500.
+                conn.execute(text(f"SET LOCAL lock_timeout = '{_SPERR_ZEITLIMIT}'"))
                 conn.execute(text(f"LOCK TABLE {tabelle} IN SHARE ROW EXCLUSIVE MODE"))
                 hoechste = conn.execute(text(f"SELECT MAX({spalte}) FROM {tabelle}")).scalar()
                 # Nächster Wert wäre letzter+1 (gerufen) bzw. letzter (nicht gerufen);
@@ -353,6 +362,19 @@ def _sequenzen_zuruecksetzen(stand: dict[str, tuple[str, str, int, bool]]) -> bo
             alle_gut = False
             logger.error("Restore: Sequenz %s ließ sich nach dem Rückrollen nicht zurücksetzen", seq, exc_info=True)
     return alle_gut
+
+
+def _meldung_zaehler_offen() -> str:
+    """
+    Ehrliche Meldung, wenn die ID-Zähler nach einem Rückrollen nicht zurückgesetzt
+    werden konnten (#136 NA2). KEIN Rat zum Neustart: Der Start zieht die Zähler
+    nicht nach (bewusst — er würde eine Sequenz über MAX(id) zurückdrehen).
+    """
+    return (
+        "Die ID-Zähler ließen sich nicht vollständig zurücksetzen — das Anlegen neuer Einträge kann "
+        "scheitern, bis sie nachgezogen sind. Ein erneutes Einspielen eines gültigen Backups zieht sie "
+        "nach; Einzelheiten stehen im Log."
+    )
 
 
 def _lese_eintrag(zf: zipfile.ZipFile, info: zipfile.ZipInfo, ziel=None) -> bytes | None:
@@ -412,13 +434,16 @@ def _bild_eintraege(zf: zipfile.ZipFile) -> list[tuple[zipfile.ZipInfo, tuple[st
             teile = (teile[0][1:],) + teile[1:]
         eintraege.append((info, teile))
     ziele = [teile for _, teile in eintraege]
-    dateien = set(ziele)
-    if len(dateien) != len(ziele):
+    zaehler = collections.Counter(ziele)
+    doppelt = next((t for t, n in zaehler.items() if n > 1), None)
+    if doppelt is not None:
         # #136 NA1: zwei Einträge mit demselben Ziel (z. B. ein umbenannter Rest
         # neben einem gleichnamigen echten Ordner, oder „images//x" neben
-        # „images/x") — der spätere überschriebe den früheren still.
-        doppelt = next(t for t in ziele if ziele.count(t) > 1)
+        # „images/x") — der spätere überschriebe den früheren still. NA2:
+        # linear gezählt — die frühere Suche war quadratisch (gemessen 4,7 s bei
+        # 20 000 Einträgen, auf der Ereignisschleife).
         raise HTTPException(status_code=400, detail=f"ZIP enthält images/{'/'.join(doppelt)} mehrfach")
+    dateien = set(zaehler)
     ordner = {teile[:i] for _, teile in eintraege for i in range(1, len(teile))}
     konflikt = dateien & ordner
     if konflikt:
@@ -688,25 +713,19 @@ async def restore(file: UploadFile = File(...), confirm: str = Form("")):
                 if zurueck and not sequenzen_gut:
                     # #136 NA1: „Es wurde nichts geändert" wäre falsch — ID-Zähler
                     # stehen womöglich auf dem Stand des Backups.
-                    raise HTTPException(
-                        status_code=500,
-                        detail=(
-                            "Restore abgebrochen; die Daten sind im alten Stand, aber die ID-Zähler ließen "
-                            "sich nicht vollständig zurücksetzen. Bitte die App neu starten und das Log prüfen."
-                        ),
-                    ) from exc
+                    raise HTTPException(status_code=500, detail=_meldung_zaehler_offen()) from exc
                 if not zurueck:
                     # Die ursprüngliche Antwort sagte womöglich „Es wurde nichts
                     # geändert" — das stimmt dann nicht mehr. Ehrlich melden; die
                     # Ordner bleiben liegen (409 bis zur Prüfung, Fehlerzeile im Log).
-                    raise HTTPException(
-                        status_code=500,
-                        detail=(
-                            "Restore abgebrochen, und der Bildordner ließ sich nicht vollständig zurücktauschen. "
-                            "Die Datenbank ist im alten Stand; alte und neue Bilder liegen in .restore-Ordnern im "
-                            "Bildordner — bitte von Hand prüfen."
-                        ),
-                    ) from exc
+                    detail = (
+                        "Restore abgebrochen, und der Bildordner ließ sich nicht vollständig zurücktauschen. "
+                        "Die Daten sind im alten Stand; alte und neue Bilder liegen in .restore-Ordnern im "
+                        "Bildordner — bitte von Hand prüfen."
+                    )
+                    if not sequenzen_gut:  # #136 NA2: Doppelfehler — auch die Zähler nennen
+                        detail += " " + _meldung_zaehler_offen()
+                    raise HTTPException(status_code=500, detail=detail) from exc
                 raise
             tausch.abschliessen()
     finally:

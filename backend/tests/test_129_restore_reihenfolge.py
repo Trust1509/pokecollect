@@ -646,19 +646,93 @@ def test_scheiterndes_zuruecksetzen_meldet_ehrlich_500(client, stand, monkeypatc
     echt_zurueck = data_api._sequenzen_zuruecksetzen
     monkeypatch.setattr(data_api, "_sequenzen_nachziehen", setval_dann_fehler)
     monkeypatch.setattr(data_api, "_sequenzen_zuruecksetzen", lambda stand: False)
-    r = _restore(client, stand["zip_a"])
-    # gezielt zurück, nicht monkeypatch.undo() (nähme den conftest-Netzschutz mit)
-    monkeypatch.setattr(data_api, "_sequenzen_nachziehen", echt)
-    monkeypatch.setattr(data_api, "_sequenzen_zuruecksetzen", echt_zurueck)
-    assert r.status_code == 500, r.text
-    assert "ID-Zähler" in r.json()["detail"] and "nichts geändert" not in r.json()["detail"]
-    assert client.get(f"/api/v1/cards/{stand['karte_b']}").status_code == 200, "Daten nicht im alten Stand"
-    # Die Zähler stehen hier absichtlich auf dem Backup-Stand — für die
-    # Folgetests auf MAX(id) heilen.
     from app.database import engine
 
-    with engine.begin() as conn:
-        data_api._sequenzen_nachziehen(conn)
+    try:
+        r = _restore(client, stand["zip_a"])
+        # gezielt zurück, nicht monkeypatch.undo() (nähme den conftest-Netzschutz mit)
+        monkeypatch.setattr(data_api, "_sequenzen_nachziehen", echt)
+        monkeypatch.setattr(data_api, "_sequenzen_zuruecksetzen", echt_zurueck)
+        assert r.status_code == 500, r.text
+        detail = r.json()["detail"]
+        assert "ID-Zähler" in detail and "nichts geändert" not in detail
+        # NA2: kein Rat zum Neustart — der Start zieht die Zähler nicht nach.
+        assert "neu starten" not in detail
+        assert client.get(f"/api/v1/cards/{stand['karte_b']}").status_code == 200, "Daten nicht im alten Stand"
+    finally:
+        # Die Zähler stehen hier absichtlich auf dem Backup-Stand — für die
+        # Folgetests auf MAX(id) heilen, auch wenn eine Prüfung oben scheitert (NA2).
+        monkeypatch.setattr(data_api, "_sequenzen_nachziehen", echt)
+        with engine.begin() as conn:
+            echt(conn)
+
+
+def test_zuruecksetzen_meldet_eine_kaputte_sequenz_und_setzt_die_anderen(client, stand):
+    # NA2 (Blindprüfer): Dass die ECHTE Funktion bei einem Fehler False liefert,
+    # prüfte kein Test (Mutante „immer True" überlebte). Eine Sequenz, die es
+    # nicht gibt, darf die übrigen nicht aufhalten.
+    import app.api.v1.data as data_api
+
+    seq, wert = _karten_sequenz()
+    vorher = data_api._sequenzen_merken()[seq]
+    kaputt = {"public.gibt_es_nicht_136_seq": ("pokemon_cards", "id", 1, True), seq: wert}
+    assert data_api._sequenzen_zuruecksetzen(kaputt) is False
+    assert data_api._sequenzen_merken()[seq] == vorher
+
+
+def test_zuruecksetzen_wartet_nicht_endlos_auf_eine_sperre(client, stand):
+    # NA2 (Blindprüfer, gemessen): Hält eine fremde Transaktion eine Schreibsperre
+    # auf der Tabelle, wartete das Zurücksetzen ohne Zeitlimit — und mit ihm die
+    # ganze App (restore ist synchron auf der Ereignisschleife). Jetzt: Zeitlimit,
+    # dann False (→ ehrliche 500).
+    import time
+
+    from sqlalchemy import text
+
+    import app.api.v1.data as data_api
+    from app.database import engine
+
+    seq, wert = _karten_sequenz()
+    halter = engine.connect()
+    trans = halter.begin()
+    try:
+        halter.execute(text("INSERT INTO pokemon_cards (kartenname, besessen, wunschliste, im_pokedex) "
+                            "VALUES ('Halter-136', false, false, false)"))
+        start = time.monotonic()
+        ergebnis = data_api._sequenzen_zuruecksetzen({seq: wert})
+        dauer = time.monotonic() - start
+    finally:
+        trans.rollback()
+        halter.close()
+    assert ergebnis is False, "trotz gehaltener Sperre als gelungen gemeldet"
+    assert dauer < 60, f"wartete {dauer:.0f} s — kein Zeitlimit?"
+
+
+def test_doppelfehler_nennt_auch_die_zaehler(client, stand, monkeypatch):
+    # NA2 (Blindprüfer): scheitern Bild-Rücktausch UND Zähler, nannte die
+    # Meldung nur die Bilder.
+    import app.api.v1.data as data_api
+
+    monkeypatch.setattr(data_api._Tausch, "zuruecknehmen", lambda self: False)
+    monkeypatch.setattr(data_api, "_sequenzen_zuruecksetzen", lambda stand: False)
+
+    def tausch_scheitert(self):
+        raise OSError("simuliert: Tausch")
+
+    monkeypatch.setattr(data_api._Tausch, "tauschen", tausch_scheitert)
+    import shutil
+
+    from app.database import engine
+
+    try:
+        r = _restore(client, stand["zip_a"])
+        assert r.status_code == 500, r.text
+        assert "Bildordner" in r.json()["detail"] and "ID-Zähler" in r.json()["detail"]
+    finally:
+        for n in _zwischenordner():
+            shutil.rmtree(_bilder() / n, ignore_errors=True)
+        with engine.begin() as conn:  # Zähler stehen absichtlich auf dem Backup-Stand → heilen
+            data_api._sequenzen_nachziehen(conn)
 
 
 def _lokalen_kopf_utf8_kaputt(zip_bytes: bytes, name: str) -> bytes:
