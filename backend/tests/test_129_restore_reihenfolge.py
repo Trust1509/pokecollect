@@ -844,3 +844,49 @@ def test_fehler_nach_angehobenem_zaehler_bleibt_anlegbar(client, stand, monkeypa
     client.delete(f"/api/v1/cards/{r.json()['id']}")
     assert r.json()["id"] > hoch, "Sequenz nach dem Rückrollen wieder gesenkt?"
     _stand_b_unveraendert(client, stand["karte_b"])
+
+
+# ── #143: fremde Zeilensperre ────────────────────────────────────────────────
+
+
+def test_fremde_zeilensperre_gibt_503_statt_zu_haengen(client, stand):
+    # #143 Punkt 2 (Blindprüfer #142, gemessen: nach 20 s hing der Restore noch):
+    # Hält eine fremde Sitzung eine Zeilensperre, wartete das DELETE in
+    # _restore_tables unbegrenzt — der Endpunkt läuft synchron auf der
+    # Ereignisschleife, die ganze App stand. Fenster erzwungen: Die Sperre steht,
+    # BEVOR der Restore beginnt. Erwartet: ehrliche 503 nach dem Zeitlimit,
+    # nichts geändert, keine Reste.
+    import threading
+    import time
+
+    from sqlalchemy import text
+
+    from app.database import engine
+
+    ergebnis = {}
+    halter = engine.connect()
+    trans = halter.begin()
+    try:
+        halter.execute(text("UPDATE pokemon_cards SET kartenname = kartenname WHERE id = :i"),
+                       {"i": stand["karte_b"]})
+
+        def einspielen():
+            t0 = time.monotonic()
+            r = _restore(client, stand["zip_a"])
+            ergebnis["r"] = r
+            ergebnis["dauer"] = time.monotonic() - t0
+
+        faden = threading.Thread(target=einspielen)
+        faden.start()
+        faden.join(20)
+        hing = faden.is_alive()
+    finally:
+        trans.rollback()
+        halter.close()
+    faden.join(60)
+    assert not hing, "Restore hing länger als 20 s an der fremden Sperre"
+    r = ergebnis["r"]
+    assert r.status_code == 503, r.text
+    assert "nichts geändert" in r.json()["detail"], r.text
+    assert ergebnis["dauer"] < 15, f"{ergebnis['dauer']:.1f} s"
+    _stand_b_unveraendert(client, stand["karte_b"])

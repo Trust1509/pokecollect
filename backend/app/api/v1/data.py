@@ -32,7 +32,9 @@ from pathlib import Path, PurePosixPath
 from fastapi import APIRouter, File, Form, HTTPException, UploadFile
 from fastapi.responses import FileResponse, StreamingResponse
 from sqlalchemy import Integer, text
-from sqlalchemy.exc import DataError, DBAPIError, IntegrityError, ProgrammingError, StatementError
+from sqlalchemy.exc import (
+    DataError, DBAPIError, IntegrityError, OperationalError, ProgrammingError, StatementError,
+)
 from starlette.background import BackgroundTask
 
 from app.config import settings
@@ -69,6 +71,10 @@ _ZIP_LESEFEHLER = (
     zipfile.BadZipFile, zlib.error, lzma.LZMAError, OSError, EOFError, RuntimeError, NotImplementedError,
     UnicodeDecodeError,
 )
+# Höchstens so lange wartet der Restore auf eine fremde Sperre (#143): Er läuft
+# synchron auf der Ereignisschleife — solange er wartet, steht die ganze App
+# (vom Blindprüfer gemessen: ohne Grenze nach 20 s noch hängend). Danach 503.
+_RESTORE_SPERR_ZEITLIMIT = "5s"
 # Längster Name eines Pfadteils auf ext4/ZFS/btrfs (NAME_MAX), in Bytes.
 _NAME_MAX_BYTES = 255
 # Längster ganzer Pfad unter Linux (PATH_MAX, einschließlich Nullbyte), in Bytes (#136).
@@ -248,6 +254,10 @@ def _restore_tables(payload: dict, vor_commit=None) -> dict[str, int]:
         logger.warning("Restore: unbekannte Tabellen im Backup werden ignoriert: %s", sorted(unknown))
 
     with engine.begin() as conn:
+        # #143: Hält eine fremde Sitzung eine Zeilen- oder Tabellensperre, wartete
+        # das DELETE unbegrenzt. Gilt für jede Sperre dieser Transaktion; die
+        # Laufzeit großer INSERTs begrenzt es bewusst NICHT (kein statement_timeout).
+        conn.execute(text(f"SET LOCAL lock_timeout = '{_RESTORE_SPERR_ZEITLIMIT}'"))
         for table in reversed(tables):
             conn.execute(table.delete())
         for table in tables:
@@ -547,6 +557,11 @@ def _ist_backup_fehler(exc: BaseException) -> bool:
     return isinstance(exc, (StatementError, ValueError))
 
 
+def _ist_sperr_zeitlimit(exc: BaseException) -> bool:
+    """#143: lock_timeout abgelaufen (SQLSTATE 55P03, lock_not_available)."""
+    return isinstance(exc, OperationalError) and getattr(getattr(exc, "orig", None), "pgcode", None) == "55P03"
+
+
 def _tabellen_einspielen(payload: dict, vor_commit=None) -> dict[str, int]:
     """
     `_restore_tables` mit sauberer Ablehnung (#129): Passt das BACKUP nicht zur
@@ -566,6 +581,15 @@ def _tabellen_einspielen(payload: dict, vor_commit=None) -> dict[str, int]:
     try:
         return _restore_tables(payload, vor_commit=vor_commit)
     except (StatementError, ValueError) as exc:
+        if _ist_sperr_zeitlimit(exc):
+            # #143: weder am Backup (400) noch ein Defekt (500) — die Datenbank war
+            # belegt. Die Transaktion ist zurückgerollt, der Bildtausch nie begonnen.
+            logger.warning("Restore: fremde Sperre länger als %s — abgebrochen.", _RESTORE_SPERR_ZEITLIMIT)
+            raise HTTPException(
+                status_code=503,
+                detail="Die Datenbank ist gerade durch eine andere Aktion belegt (etwa einen Preis-Abgleich). "
+                       "Restore abgebrochen, es wurde nichts geändert — bitte in einer Minute erneut versuchen.",
+            ) from None
         if not _ist_backup_fehler(exc):
             raise
         logger.warning("Restore: Tabellen ließen sich nicht einspielen: %s", getattr(exc, "orig", exc))
