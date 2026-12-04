@@ -339,15 +339,26 @@ def _sequenzen_zuruecksetzen(stand: dict[str, tuple[str, str, int, bool]]) -> bo
     nicht bestätigte Zeile nicht (vom Blindprüfer gemessen). Ein Fehler an
     EINER Sequenz hält die übrigen nicht auf. Liefert False, wenn mindestens
     eine nicht zurückgesetzt werden konnte (Aufrufer meldet das ehrlich).
+
+    #142: Steht eine Sequenz noch genau auf dem gemerkten Stand, wird sie nicht
+    angefasst — sonst wartete auch ein Fehler VOR dem setval-Schritt auf eine
+    fremde Schreibsperre und machte nach dem Zeitlimit aus dem 400 ein 500
+    (vom Blindprüfer gemessen).
     """
     alle_gut = True
     for seq, (tabelle, spalte, letzter, gerufen) in stand.items():
         try:
+            with engine.connect() as conn:
+                jetzt = conn.execute(text(f"SELECT last_value, is_called FROM {seq}")).one()
+            if (int(jetzt[0]), bool(jetzt[1])) == (letzter, gerufen):
+                continue
             with engine.begin() as conn:
                 # #136 NA2: nie unbegrenzt warten — restore läuft synchron auf der
                 # Ereignisschleife; ohne Zeitlimit hinge die ganze App (gemessen:
                 # /health stand, solange eine fremde Schreibsperre offen war).
-                # Ein Zeitüberschreiten zählt als gescheitert → ehrliche 500.
+                # Das Zeitlimit gilt JE verstellter Sequenz (#142: im schlimmsten
+                # Fall Anzahl × 5 s, gemessen bis 30 s). Ein Zeitüberschreiten
+                # zählt als gescheitert → ehrliche 500.
                 conn.execute(text(f"SET LOCAL lock_timeout = '{_SPERR_ZEITLIMIT}'"))
                 conn.execute(text(f"LOCK TABLE {tabelle} IN SHARE ROW EXCLUSIVE MODE"))
                 hoechste = conn.execute(text(f"SELECT MAX({spalte}) FROM {tabelle}")).scalar()
@@ -364,16 +375,37 @@ def _sequenzen_zuruecksetzen(stand: dict[str, tuple[str, str, int, bool]]) -> bo
     return alle_gut
 
 
+_ZAEHLER_ABHILFE = (
+    "So lassen sie sich gefahrlos nachziehen: ein frisches Backup ziehen („Backup herunterladen“ in den "
+    "Einstellungen) und genau dieses wieder einspielen — es enthält den jetzigen Stand, es geht nichts "
+    "verloren. Kein älteres Backup dafür verwenden: Alles seit dessen Erstellung ginge verloren. Ein "
+    "Neustart der App zieht die Zähler nicht nach. Einzelheiten stehen im Log."
+)
+
+
 def _meldung_zaehler_offen() -> str:
     """
     Ehrliche Meldung, wenn die ID-Zähler nach einem Rückrollen nicht zurückgesetzt
     werden konnten (#136 NA2). KEIN Rat zum Neustart: Der Start zieht die Zähler
     nicht nach (bewusst — er würde eine Sequenz über MAX(id) zurückdrehen).
+
+    #142: nennt den Datenzustand und rät nur zu einem FRISCHEN Backup — der
+    frühere Rat „ein gültiges Backup erneut einspielen" hätte mit einem älteren
+    Backup alle Daten seither gelöscht.
     """
     return (
-        "Die ID-Zähler ließen sich nicht vollständig zurücksetzen — das Anlegen neuer Einträge kann "
-        "scheitern, bis sie nachgezogen sind. Ein erneutes Einspielen eines gültigen Backups zieht sie "
-        "nach; Einzelheiten stehen im Log."
+        "Restore abgebrochen — die Daten sind im alten Stand, es wurde nichts eingespielt. Die "
+        "ID-Zähler ließen sich aber nicht vollständig zurücksetzen; das Anlegen neuer Einträge kann "
+        "scheitern, bis sie nachgezogen sind. " + _ZAEHLER_ABHILFE
+    )
+
+
+def _meldung_zaehler_offen_mit_resten() -> str:
+    """#142 Punkt 5: Doppelfehler — solange .restore-Ordner liegen, lehnt jeder Restore mit 409 ab."""
+    return (
+        "Auch die ID-Zähler ließen sich nicht vollständig zurücksetzen; das Anlegen neuer Einträge "
+        "kann scheitern, bis sie nachgezogen sind. Dafür erst die .restore-Ordner prüfen und entfernen "
+        "(bis dahin wird jedes Einspielen abgelehnt), dann: " + _ZAEHLER_ABHILFE
     )
 
 
@@ -690,12 +722,15 @@ async def restore(file: UploadFile = File(...), confirm: str = Form("")):
             token = uuid.uuid4().hex
             zwischen = images_dir / f"{_RESTORE_PRAEFIX}neu-{token}"
             tausch = _Tausch(images_dir, zwischen, images_dir / f"{_RESTORE_PRAEFIX}alt-{token}")
-            # #136: genauer Stand der Sequenzen, bevor irgendetwas sie anfasst.
-            sequenzen_vorher = _sequenzen_merken()
             tabellen_begonnen = False
+            sequenzen_vorher: dict = {}
             zwischen.mkdir()
             try:
                 images = _bilder_bereitstellen(zf, eintraege, zwischen)
+                # #136: genauer Stand der Sequenzen, bevor irgendetwas sie anfasst —
+                # #142: erst NACH dem langen Bilder-Schritt, sonst kann eine in der
+                # Zwischenzeit angelegte und gelöschte Karte ihre id wiederbekommen.
+                sequenzen_vorher = _sequenzen_merken()
                 tabellen_begonnen = True
                 counts = _tabellen_einspielen(payload, vor_commit=tausch.tauschen)
             except BaseException as exc:
@@ -724,7 +759,7 @@ async def restore(file: UploadFile = File(...), confirm: str = Form("")):
                         "Bildordner — bitte von Hand prüfen."
                     )
                     if not sequenzen_gut:  # #136 NA2: Doppelfehler — auch die Zähler nennen
-                        detail += " " + _meldung_zaehler_offen()
+                        detail += " " + _meldung_zaehler_offen_mit_resten()
                     raise HTTPException(status_code=500, detail=detail) from exc
                 raise
             tausch.abschliessen()
