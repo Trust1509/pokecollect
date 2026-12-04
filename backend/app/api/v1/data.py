@@ -38,7 +38,7 @@ from sqlalchemy.exc import (
 from starlette.background import BackgroundTask
 
 from app.config import settings
-from app.database import Base, engine
+from app.database import Base, engine, hintergrundlaeufe_aktiv
 from app.models.card import PokemonCard
 from app.services import bild_spiegel
 from app.services.card_images import MEDIA_PATH_COLUMNS, safe_media_path
@@ -592,7 +592,7 @@ def _tabellen_einspielen(payload: dict, vor_commit=None) -> dict[str, int]:
             raise HTTPException(
                 status_code=503,
                 detail="Die Datenbank ist gerade durch eine andere Aktion belegt. "
-                       "Restore abgebrochen, es wurde nichts geändert — bitte in einer Minute erneut versuchen.",
+                       "Restore abgebrochen, es wurde nichts geändert — bitte gleich erneut versuchen.",
             ) from None
         if not _ist_backup_fehler(exc):
             raise
@@ -614,6 +614,20 @@ async def restore(file: UploadFile = File(...), confirm: str = Form("")):
         raise HTTPException(
             status_code=400,
             detail='Restore nicht bestätigt — confirm="JA_WIRKLICH" ist Pflicht (ersetzt ALLE Daten).',
+        )
+
+    # #143 NA2 (Blindprüfer): Ein laufender Hintergrundlauf (Preis-Abgleich,
+    # Katalog-Sync) hält geladene Zeilen über seine `await`s und schreibt sie am
+    # Ende per id zurück — nach einem Restore in FREMDE, eingespielte Zeilen
+    # (falsche Preise). Und seine offene Transaktion blockiert die Light-
+    # Migrations. Deshalb vorher ablehnen. Sicher, weil dieser Endpunkt danach
+    # kein `await` mehr enthält: Bis er antwortet, startet auf derselben
+    # Ereignisschleife kein neuer Lauf.
+    if hintergrundlaeufe_aktiv():
+        raise HTTPException(
+            status_code=409,
+            detail="Gerade läuft ein Hintergrundlauf (etwa Preis-Abgleich oder Katalog-Sync). Restore "
+                   "abgelehnt, es wurde nichts geändert — bitte warten, bis er fertig ist.",
         )
 
     # Größenlimit 500 MB (Starlette hat den Upload bereits gespoolt).

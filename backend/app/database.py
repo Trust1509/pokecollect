@@ -19,6 +19,17 @@ def get_db():
         db.close()
 
 
+# #143 NA2: Zahl der gerade laufenden Hintergrund-/Cron-Läufe. Alle laufen als
+# Coroutinen auf derselben Ereignisschleife (ein uvicorn-Prozess); der Restore
+# liest den Wert und lehnt ab, solange einer läuft (siehe api/v1/data.py).
+_laufende_hintergrundlaeufe = 0
+
+
+def hintergrundlaeufe_aktiv() -> int:
+    """Wie viele Läufe über `run_with_session` gerade aktiv sind (#143 NA2)."""
+    return _laufende_hintergrundlaeufe
+
+
 async def run_with_session(fn, *args, **kwargs):
     """
     Führt eine async Service-Funktion mit eigener, frischer Session aus —
@@ -27,8 +38,11 @@ async def run_with_session(fn, *args, **kwargs):
     BackgroundTasks laufen nach dem Schließen der Request-Session und
     brauchen deshalb diese eigene.
     """
+    global _laufende_hintergrundlaeufe
+    _laufende_hintergrundlaeufe += 1
     db = SessionLocal()
     try:
         return await fn(db, *args, **kwargs)
     finally:
         db.close()
+        _laufende_hintergrundlaeufe -= 1

@@ -866,6 +866,7 @@ def test_fremde_zeilensperre_gibt_503_statt_zu_haengen(client, stand):
     ergebnis = {}
     halter = engine.connect()
     trans = halter.begin()
+    faden = None
     try:
         halter.execute(text("UPDATE pokemon_cards SET kartenname = kartenname WHERE id = :i"),
                        {"i": stand["karte_b"]})
@@ -883,14 +884,15 @@ def test_fremde_zeilensperre_gibt_503_statt_zu_haengen(client, stand):
     finally:
         trans.rollback()
         halter.close()
-    faden.join(60)
+        if faden is not None:  # #143 NA2: sonst verdeckt ein NameError die Ursache
+            faden.join(60)
     assert not hing, "Restore hing länger als 20 s an der fremden Sperre"
     r = ergebnis["r"]
     assert r.status_code == 503, r.text
     assert "nichts geändert" in r.json()["detail"], r.text
     # #143 NA1 (Blind- und Gegenprüfer: „12s" überlebte „< 15"): Das Zeitlimit von 5 s
     # muss wirklich abgewartet und darf nicht wesentlich überschritten werden.
-    assert 4 <= ergebnis["dauer"] < 8, f"{ergebnis['dauer']:.1f} s"
+    assert 4 <= ergebnis["dauer"] < 7, f"{ergebnis['dauer']:.1f} s"  # NA2: „7s" überlebte „< 8"
     _stand_b_unveraendert(client, stand["karte_b"])
 
 
@@ -950,5 +952,46 @@ def test_lesende_fremdsitzung_laesst_light_migrations_nicht_haengen(client, stan
     r = ergebnis["r"]
     assert r.status_code == 500, r.text
     assert "eingespielt" in r.json()["detail"] and "neu starten" in r.json()["detail"], r.text
-    assert ergebnis["dauer"] < 12, f"{ergebnis['dauer']:.1f} s"
+    # NA2 (Blindprüfer): „1ms" statt des übergebenen Werts überlebte „< 12" — Untergrenze dazu.
+    assert 4 <= ergebnis["dauer"] < 12, f"{ergebnis['dauer']:.1f} s"
     assert client.get(f"/api/v1/cards/{stand['karte_b']}").status_code == 404, "Restore wurde nicht eingespielt"
+
+
+def test_laufender_hintergrundlauf_lehnt_restore_ab(client, stand, monkeypatch):
+    # #143 NA2 (Blindprüfer): Ein laufender Preis-Abgleich hält geladene Karten über
+    # seine `await`s und schreibt sie am Ende per id zurück — nach einem Restore in
+    # fremde, eingespielte Zeilen. Solange ein Lauf aktiv ist: 409, nichts geändert.
+    import app.database as database
+
+    monkeypatch.setattr(database, "_laufende_hintergrundlaeufe", 1)
+    try:
+        r = _restore(client, stand["zip_a"])
+    finally:
+        monkeypatch.setattr(database, "_laufende_hintergrundlaeufe", 0)
+    assert r.status_code == 409, r.text
+    assert "nichts geändert" in r.json()["detail"], r.text
+    _stand_b_unveraendert(client, stand["karte_b"])
+
+
+def test_run_with_session_zaehlt_laufende_hintergrundlaeufe():
+    # #143 NA2: Der Zähler steigt während des Laufs und fällt danach — auch, wenn
+    # der Lauf mit einer Ausnahme endet (sonst sperrte ein einziger Fehler jeden Restore).
+    import asyncio
+
+    import app.database as database
+
+    gesehen = []
+
+    async def lauf(db):
+        gesehen.append(database.hintergrundlaeufe_aktiv())
+
+    async def kaputt(db):
+        gesehen.append(database.hintergrundlaeufe_aktiv())
+        raise RuntimeError("simuliert")
+
+    vorher = database.hintergrundlaeufe_aktiv()
+    asyncio.run(database.run_with_session(lauf))
+    with pytest.raises(RuntimeError):
+        asyncio.run(database.run_with_session(kaputt))
+    assert gesehen == [vorher + 1, vorher + 1]
+    assert database.hintergrundlaeufe_aktiv() == vorher
