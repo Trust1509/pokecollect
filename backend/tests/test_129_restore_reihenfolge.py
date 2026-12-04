@@ -586,8 +586,15 @@ def test_fehler_nach_setval_setzt_sequenzen_genau_zurueck(client, stand, monkeyp
     geloescht = _naechste_karten_id_nach_loeschen(client)
     echt = data_api._sequenzen_nachziehen
 
+    from sqlalchemy import text
+
+    seq, wert = _karten_sequenz()
+
     def setval_dann_fehler(conn):
         echt(conn)  # alle Sequenzen stehen jetzt auf dem Backup-Stand …
+        # #142: der echte Schritt dreht nie zurück — die Kartensequenz hier sicher verstellen
+        # (setval ist nicht transaktional, das bleibt nach dem Rückrollen stehen).
+        conn.execute(text("SELECT setval(CAST(:s AS regclass), :v, true)"), {"s": seq, "v": wert[2] + 500})
         raise ValueError("simuliert: Fehler nach setval")  # … dann scheitert der Rest
 
     vorher = data_api._sequenzen_merken()
@@ -717,7 +724,7 @@ def test_zuruecksetzen_wartet_nicht_endlos_auf_eine_sperre(client, stand):
         halter.close()
     assert ergebnis is False, "trotz gehaltener Sperre als gelungen gemeldet"
     # #142: 60 s ließen ein Zeitlimit von 45 s durch. Erwartet: 5 s (+ Spiel).
-    assert dauer < 10, f"wartete {dauer:.0f} s — Zeitlimit zu lang oder fehlt?"
+    assert dauer < 8, f"wartete {dauer:.0f} s — Zeitlimit zu lang oder fehlt?"
 
 
 def test_doppelfehler_nennt_auch_die_zaehler(client, stand, monkeypatch):
@@ -742,10 +749,7 @@ def test_doppelfehler_nennt_auch_die_zaehler(client, stand, monkeypatch):
         detail = r.json()["detail"]
         assert "Bildordner" in detail and "ID-Zähler" in detail
         _zaehler_meldung_gefahrlos(detail)
-        # #142 Punkt 5: Solange .restore-Ordner liegen, lehnt der Restore mit 409 ab —
-        # die Meldung muss das Wegräumen VOR dem Einspielen nennen.
-        assert "erst" in detail.lower() and ".restore" in detail and "entfern" in detail, detail
-        assert detail.index("entfern") < detail.index("frisches Backup"), detail
+        _meldung_mit_resten_sicher(detail)
     finally:
         for n in _zwischenordner():
             shutil.rmtree(_bilder() / n, ignore_errors=True)
@@ -903,36 +907,52 @@ def _zaehler_meldung_gefahrlos(detail: str) -> None:
     assert "älteres Backup" in detail and "verloren" in detail, detail
 
 
-def test_unveraenderte_sequenz_wird_nicht_angefasst(client, stand):
-    # #142 Punkt 2 (Blindprüfer, gemessen): Auch bei einem Fehler VOR dem
-    # setval-Schritt wurde jede Sequenz gesperrt und gesetzt — hielt eine fremde
-    # Sitzung eine Schreibsperre, wurde nach 5 s aus dem 400 ein 500. Steht die
-    # Sequenz noch auf dem gemerkten Stand, gibt es nichts zurückzusetzen.
-    import time
+def _meldung_mit_resten_sicher(detail: str) -> None:
+    """#142 NA1 (alle drei Stimmen): .restore-Ordner können die EINZIGEN Kopien alter Bilder sein —
+    zuerst sichern, dann zurücklegen, erst danach entfernen."""
+    assert "nichts löschen" in detail, detail
+    assert ".restore-alt" in detail and "zurück in den Bildordner" in detail, detail
+    i_backup = detail.index("frisches Backup")
+    assert i_backup < detail.index("zurück in den Bildordner") < detail.index("entfernen"), detail
 
+
+def test_gleichstand_nach_setval_bei_fremder_einfuegung(client, stand):
+    # #142 NA1 (Gegenprüfer, gemessen): Die erste Fassung übersprang Sequenzen, die
+    # dem gemerkten Stand glichen. Trifft setval zufällig den gemerkten Wert, während
+    # eine fremde Einfügung ihre id schon gezogen hat, stand die Sequenz danach unter
+    # einer bestätigten id — der nächste INSERT scheiterte (UniqueViolation).
     from sqlalchemy import text
 
     import app.api.v1.data as data_api
     from app.database import engine
 
     seq, wert = _karten_sequenz()
-    halter = engine.connect()
-    trans = halter.begin()
+    with engine.begin() as fremd:  # fremde Einfügung zieht id wert+1 und bestätigt
+        fremd_id = fremd.execute(text(
+            "INSERT INTO pokemon_cards (kartenname, besessen, wunschliste, im_pokedex) "
+            "VALUES ('Fremd-142', true, false, false) RETURNING id")).scalar()
     try:
-        # Sperre wie eine fremde Schreibsitzung, OHNE die Sequenz zu verbrauchen.
-        halter.execute(text("LOCK TABLE pokemon_cards IN ROW EXCLUSIVE MODE"))
-        start = time.monotonic()
-        ergebnis = data_api._sequenzen_zuruecksetzen({seq: wert})
-        dauer = time.monotonic() - start
+        with engine.begin() as conn:  # setval des Restore trifft genau den gemerkten Stand
+            conn.execute(text("SELECT setval(CAST(:s AS regclass), :v, :c)"),
+                         {"s": seq, "v": wert[2], "c": wert[3]})
+        assert data_api._sequenzen_merken()[seq] == wert  # sieht unverändert aus …
+        assert data_api._sequenzen_zuruecksetzen({seq: wert}) is True
+        r = client.post("/api/v1/cards", json={"kartenname": "Nach-Gleichstand-142", "besessen": True})
+        assert r.status_code == 201, f"… stand aber unter einer vergebenen id: {r.text}"
+        assert r.json()["id"] > fremd_id
+        client.delete(f"/api/v1/cards/{r.json()['id']}")
     finally:
-        trans.rollback()
-        halter.close()
-    assert ergebnis is True
-    assert dauer < 2, f"wartete {dauer:.1f} s auf eine Sperre, obwohl nichts zu tun war"
+        client.delete(f"/api/v1/cards/{fremd_id}")
 
 
-def test_kaputtes_backup_bei_fremder_sperre_bleibt_400(client, stand):
-    # #142 Punkt 2 durch die Tür: Tabellenfehler (vor setval) + fremde Schreibsperre → 400.
+def test_kaputtes_backup_bei_fremder_einfuegung_bleibt_400(client, stand, monkeypatch):
+    # #142 Punkt 2 durch die Tür: Tabellenfehler (VOR setval) und eine fremde,
+    # noch offene Einfügung, die schon eine id gezogen hat (die Sequenz weicht also
+    # vom gemerkten Stand ab) → 400 sofort; vorher 500 nach dem Zeitlimit
+    # (Blindprüfer gemessen; NA1: Gegenprüfer — die erste Fassung half nur bei
+    # Sperren ohne gezogene id).
+    import time
+
     from sqlalchemy import text
 
     from app.database import engine
@@ -941,16 +961,77 @@ def test_kaputtes_backup_bei_fremder_sperre_bleibt_400(client, stand):
     zeilen = payload["tables"]["pokemon_cards"]
     zeilen.append(dict(zeilen[0]))  # doppelte id → IntegrityError VOR setval
     kaputt = _umbauen(stand["zip_a"], ersetze_data_json=json.dumps(payload).encode())
+    import app.api.v1.data as data_api
+
+    # Die fremde Sitzung zieht ihre id NACH der Momentaufnahme des Restore (im
+    # echten Ablauf während des Bilder-/Tabellen-Schritts): Momentaufnahme davor festhalten.
+    echt_merken = data_api._sequenzen_merken
+    vorher = echt_merken()
+    monkeypatch.setattr(data_api, "_sequenzen_merken", lambda: vorher)
     halter = engine.connect()
     trans = halter.begin()
     try:
-        halter.execute(text("LOCK TABLE preis_historie IN ROW EXCLUSIVE MODE"))
+        halter.execute(text("INSERT INTO pokemon_cards (kartenname, besessen, wunschliste, im_pokedex) "
+                            "VALUES ('Offen-142b', true, false, false)"))
+        start = time.monotonic()
         r = _restore(client, kaputt)
+        dauer = time.monotonic() - start
     finally:
         trans.rollback()
         halter.close()
+        monkeypatch.setattr(data_api, "_sequenzen_merken", echt_merken)
     assert r.status_code == 400, r.text
+    assert dauer < 3, f"wartete {dauer:.1f} s — Sequenzen ohne Grund zurückgesetzt?"
     _stand_b_unveraendert(client, stand["karte_b"])
+
+
+def test_gueltiger_restore_dreht_zaehler_nicht_zurueck(client, stand):
+    # #142 NA1 (Blind- und Gegenprüfer, gemessen): Der Rat „frisches Backup einspielen"
+    # setzte jede Sequenz auf MAX(id) — die nächste Karte bekam die id einer
+    # gelöschten. Stand B hat eine Karte NACH dem Backup; nach dem Einspielen von A
+    # darf ihre id nicht wieder vergeben werden.
+    r = _restore(client, stand["zip_a"])
+    assert r.status_code == 200, r.text
+    r = client.post("/api/v1/cards", json={"kartenname": "Nach-Restore-142", "besessen": True})
+    assert r.status_code == 201, r.text
+    neu = r.json()["id"]
+    client.delete(f"/api/v1/cards/{neu}")
+    assert neu > stand["karte_b"], f"id {neu} wieder vergeben (Karte B hatte {stand['karte_b']})"
+
+
+def test_zwischenordner_liegt_meldung_mit_resten(client, stand, monkeypatch):
+    # #142 NA1 (Fremdprüfer): Bleibt nach dem Rücktausch der Zwischenordner liegen und
+    # scheitern die Zähler, lehnte der empfohlene Restore mit 409 ab — die Meldung
+    # muss dann den sicheren Weg mit den Resten nennen.
+    import shutil
+
+    import app.api.v1.data as data_api
+    from app.database import engine
+
+    echt = data_api._sequenzen_nachziehen
+    echt_zurueck = data_api._sequenzen_zuruecksetzen
+    echt_rmtree = shutil.rmtree
+
+    def setval_dann_fehler(conn):
+        echt(conn)
+        raise ValueError("simuliert: Fehler nach setval")
+
+    monkeypatch.setattr(data_api, "_sequenzen_nachziehen", setval_dann_fehler)
+    monkeypatch.setattr(data_api, "_sequenzen_zuruecksetzen", lambda stand: False)
+    monkeypatch.setattr(data_api.shutil, "rmtree", lambda *a, **k: None)
+    try:
+        r = _restore(client, stand["zip_a"])
+    finally:
+        # gezielt zurück, nicht monkeypatch.undo() (nähme den conftest-Netzschutz mit)
+        monkeypatch.setattr(data_api.shutil, "rmtree", echt_rmtree)
+        monkeypatch.setattr(data_api, "_sequenzen_nachziehen", echt)
+        monkeypatch.setattr(data_api, "_sequenzen_zuruecksetzen", echt_zurueck)
+        for n in _zwischenordner():
+            echt_rmtree(_bilder() / n, ignore_errors=True)
+        with engine.begin() as conn:
+            echt(conn)
+    assert r.status_code == 500, r.text
+    _meldung_mit_resten_sicher(r.json()["detail"])
 
 
 def test_zuruecksetzen_wartet_auf_offene_einfuegung(client, stand):
@@ -974,7 +1055,7 @@ def test_zuruecksetzen_wartet_auf_offene_einfuegung(client, stand):
     try:
         fremd_id = halter.execute(text(
             "INSERT INTO pokemon_cards (kartenname, besessen, wunschliste, im_pokedex) "
-            "VALUES ('Offen-142', false, false, false) RETURNING id")).scalar()
+            "VALUES ('Offen-142', true, false, false) RETURNING id")).scalar()
         faden = threading.Thread(target=lambda: ergebnis.setdefault("r", data_api._sequenzen_zuruecksetzen({seq: wert})))
         faden.start()
         wartet = False
@@ -990,7 +1071,9 @@ def test_zuruecksetzen_wartet_auf_offene_einfuegung(client, stand):
         trans.commit()
         faden.join(10)
         assert ergebnis.get("r") is True
-        neu = _neue_karte_id(client)
+        r = client.post("/api/v1/cards", json={"kartenname": "Nach-Offen-142", "besessen": True})
+        assert r.status_code == 201, r.text
+        neu = r.json()["id"]
         assert neu > fremd_id, f"Sequenz unter eine vergebene id gefallen: neu {neu}, offen eingefügt {fremd_id}"
         client.delete(f"/api/v1/cards/{neu}")
     finally:
