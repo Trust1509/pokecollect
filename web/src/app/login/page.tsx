@@ -42,11 +42,17 @@ export default function LoginPage() {
             textDurchreichen: false,
           }),
         );
+      } else if (axios.isAxiosError(err) && err.response?.status === 429) {
+        // Zu viele Versuche (Panel #135): Das Backend begrenzt den Login selbst
+        // nicht, ein vorgeschalteter Proxy kann es. „Fehler auf dem Server“ wäre
+        // hier irreführend — warten hilft, ein anderes Passwort nicht.
+        toast.error(t.login_too_many);
       } else if (axios.isAxiosError(err) && err.response) {
         // Der Server hat geantwortet, und der Browser darf die Antwort lesen (z. B.
-        // 429 oder ein 5xx aus einer HTTPException) — also nicht „nicht erreichbar“
-        // (#131). GRENZE: Ein unbehandelter 500 kommt ohne CORS-Kopf an; der Browser
-        // verwirft ihn, axios sieht keine Antwort, und es bleibt beim Text unten.
+        // 403 von einem Proxy oder ein 5xx aus einer HTTPException) — also nicht
+        // „nicht erreichbar“ (#131). GRENZE: Ein unbehandelter 500 kommt ohne
+        // CORS-Kopf an; der Browser verwirft ihn, axios sieht keine Antwort, und es
+        // bleibt beim Text unten.
         toast.error(t.login_server_error);
       } else {
         toast.error(t.login_error);

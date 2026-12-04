@@ -67,22 +67,37 @@ function feldTextAus(eintrag: unknown, felder: Record<string, string>): string |
 }
 
 export function fehlerText(fehler: unknown, texte: FehlerTexte): string {
+  // Auch `ungueltig` geht nur als Text zurück (Panel #135): Ein Objekt dort
+  // wäre wieder ein ungültiges React-Kind. Ist es keiner, gilt der Fallback.
   try {
     const detail = detailAus(fehler);
     if (typeof detail === "string" && detail.trim() !== "") {
-      return texte.textDurchreichen === false ? texte.ungueltig : detail;
-    }
-    if (Array.isArray(detail)) {
+      if (texte.textDurchreichen !== false) return detail;
+      const ungueltig: unknown = texte.ungueltig;
+      if (typeof ungueltig === "string") return ungueltig;
+    } else if (Array.isArray(detail)) {
       if (texte.felder) {
         for (const eintrag of detail) {
           const text = feldTextAus(eintrag, texte.felder);
           if (text !== undefined) return text;
         }
       }
-      return texte.ungueltig;
+      const ungueltig: unknown = texte.ungueltig;
+      if (typeof ungueltig === "string") return ungueltig;
     }
   } catch {
     // Ein Fehlerobjekt mit werfendem Getter o. Ä. — kein Grund, die Seite zu verlieren.
   }
-  return texte.fallback;
+  // Auch der Fallback wird nur im `try` gelesen (Panel #135): `texte` mit
+  // werfendem Getter oder `null` statt der Texte würfe sonst hier. Heutige
+  // Aufrufer übergeben Literale; das ist ein Netz, kein Weg. Was dann bleibt,
+  // ist ein leerer Text: Der Toast zeigt sein Fehlersymbol, und die Funktion
+  // braucht keinen eigenen Wortlaut, der in einer Sprache fehlen könnte.
+  try {
+    const fallback: unknown = texte.fallback;
+    if (typeof fallback === "string") return fallback;
+  } catch {
+    // siehe oben
+  }
+  return "";
 }

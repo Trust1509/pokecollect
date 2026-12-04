@@ -602,6 +602,7 @@ const DE = {
   login_error: "Anmeldung nicht möglich – Server nicht erreichbar",
   login_invalid: "Anmeldung abgelehnt – Eingabe ungültig",
   login_server_error: "Anmeldung nicht möglich – Fehler auf dem Server",
+  login_too_many: "Anmeldung nicht möglich – zu viele Versuche, bitte später erneut versuchen",
   login_pw_invalid: "Passwort ungültig: zu lang (höchstens 4096 Bytes) oder mit unzulässigen Zeichen",
   login_username_invalid: "Benutzername ungültig: enthält unzulässige Zeichen",
 
@@ -1183,6 +1184,7 @@ const EN: typeof DE = {
   login_error: "Login not possible – server unreachable",
   login_invalid: "Login rejected – invalid input",
   login_server_error: "Login not possible – server error",
+  login_too_many: "Login not possible – too many attempts, please try again later",
   login_pw_invalid: "Password invalid: too long (max. 4096 bytes) or contains invalid characters",
   login_username_invalid: "Username invalid: contains invalid characters",
 
