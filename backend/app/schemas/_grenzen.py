@@ -13,7 +13,7 @@ from pydantic import Field
 
 # #138: eine Fassung im Repo, geführt in services/zahlen.py (das selbst nichts aus
 # `app` importiert, also keinen Zyklus bildet).
-from app.services.zahlen import INT4_MAX as PG_INTEGER_MAX  # noqa: E402
+from app.services.zahlen import INT4_MAX as PG_INTEGER_MAX
 
 # Geldfelder: Numeric(8,2) → max. 999.999,99; ohne Grenze → Postgres-
 # Overflow/500. Negative Beträge würden die Statistik still verfälschen → ge=0.

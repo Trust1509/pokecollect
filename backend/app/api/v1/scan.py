@@ -12,7 +12,7 @@ import logging
 from datetime import datetime, timezone
 
 from fastapi import APIRouter, BackgroundTasks, Depends, File, Form, HTTPException, UploadFile
-from sqlalchemy import func, select
+from sqlalchemy import func, select, text
 from sqlalchemy.orm import Session
 
 from app.config import settings
@@ -125,21 +125,36 @@ def _gemini_limit_reached(db: Session) -> bool:
 
 
 def _record_usage(db: Session, total_tokens: int) -> None:
-    """Zählt eine Gemini-Anfrage + Tokens für den aktuellen UTC-Tag."""
+    """
+    Zählt eine Gemini-Anfrage + Tokens für den aktuellen UTC-Tag.
+
+    #140: EIN atomares Upsert auf den Primärschlüssel `day` statt Lesen–Ändern–
+    Schreiben in Python — gleichzeitige Scans verloren sonst Buchungen (zwei
+    Sessions lasen denselben Stand; bei fehlender Tageszeile scheiterte das
+    zweite INSERT am Schlüssel und wurde still gefangen). Die Zeilensperre des
+    Upserts serialisiert die Buchungen. Gerechnet wird in bigint: In SQL liefen
+    `requests + 1` und die Tokensumme in int4 über (22003), bevor `LEAST`
+    griffe; beide Spalten bleiben bei INT4_MAX gedeckelt (#138). Scheitert die
+    Buchung, rollt sie die Session zurück — der Scan nutzt dieselbe Session
+    danach weiter (#140 NA1: ohne Rollback „current transaction is aborted“).
+    """
     try:
-        day = _today_utc()
-        row = db.get(GeminiUsage, day)
-        if row:
-            row.requests = (row.requests or 0) + 1
-            # #138: Tagessumme bei int4 deckeln — sonst scheitert jedes weitere Buchen
-            # still (Rollback auch der requests), und das Tageslimit greift nicht mehr.
-            row.tokens = min(INT4_MAX, (row.tokens or 0) + vlm.token_zahl(total_tokens))
-        else:
-            db.add(GeminiUsage(day=day, requests=1, tokens=vlm.token_zahl(total_tokens)))
+        db.execute(
+            text(
+                "INSERT INTO gemini_usage (day, requests, tokens) "
+                "VALUES (:day, 1, :tok) "
+                "ON CONFLICT (day) DO UPDATE SET "
+                "requests = LEAST(gemini_usage.requests::bigint + 1, :kappe), "
+                "tokens = LEAST(gemini_usage.tokens::bigint + :tok, :kappe)"
+            ),
+            {"day": _today_utc(), "tok": vlm.token_zahl(total_tokens), "kappe": INT4_MAX},
+        )
         db.commit()
     except Exception as exc:  # Nutzung tracken darf den Scan nie stören
         db.rollback()
-        log.debug("Gemini-Usage konnte nicht gezählt werden: %s", exc)
+        # #140 NA1: warning statt debug — eine still scheiternde Buchung setzt das
+        # Tageslimit außer Kraft und muss im üblichen Log sichtbar sein.
+        log.warning("Gemini-Usage konnte nicht gezählt werden: %s", exc)
 
 
 @router.get("/models")
