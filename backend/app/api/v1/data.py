@@ -71,9 +71,12 @@ _ZIP_LESEFEHLER = (
     zipfile.BadZipFile, zlib.error, lzma.LZMAError, OSError, EOFError, RuntimeError, NotImplementedError,
     UnicodeDecodeError,
 )
-# Höchstens so lange wartet der Restore auf eine fremde Sperre (#143): Er läuft
+# Höchstens so lange wartet der Restore auf EINE fremde Sperre (#143): Er läuft
 # synchron auf der Ereignisschleife — solange er wartet, steht die ganze App
-# (vom Blindprüfer gemessen: ohne Grenze nach 20 s noch hängend). Danach 503.
+# (vom Blindprüfer gemessen: ohne Grenze nach 20 s noch hängend). Danach 503
+# beim Einspielen, 500 bei den Light-Migrations danach. GRENZE: Die Grenze gilt
+# je Sperrversuch; folgen mehrere kurz gehaltene Sperren, addieren sich die
+# Wartezeiten (gemessen: drei Sperren à 4 s → 12 s).
 _RESTORE_SPERR_ZEITLIMIT = "5s"
 # Längster Name eines Pfadteils auf ext4/ZFS/btrfs (NAME_MAX), in Bytes.
 _NAME_MAX_BYTES = 255
@@ -255,8 +258,9 @@ def _restore_tables(payload: dict, vor_commit=None) -> dict[str, int]:
 
     with engine.begin() as conn:
         # #143: Hält eine fremde Sitzung eine Zeilen- oder Tabellensperre, wartete
-        # das DELETE unbegrenzt. Gilt für jede Sperre dieser Transaktion; die
-        # Laufzeit großer INSERTs begrenzt es bewusst NICHT (kein statement_timeout).
+        # das DELETE unbegrenzt. SET LOCAL: gilt nur in dieser Transaktion — ein
+        # SET bliebe an der Pool-Verbindung hängen (gemessen). Die Laufzeit großer
+        # INSERTs begrenzt es bewusst NICHT (kein statement_timeout).
         conn.execute(text(f"SET LOCAL lock_timeout = '{_RESTORE_SPERR_ZEITLIMIT}'"))
         for table in reversed(tables):
             conn.execute(table.delete())
@@ -587,7 +591,7 @@ def _tabellen_einspielen(payload: dict, vor_commit=None) -> dict[str, int]:
             logger.warning("Restore: fremde Sperre länger als %s — abgebrochen.", _RESTORE_SPERR_ZEITLIMIT)
             raise HTTPException(
                 status_code=503,
-                detail="Die Datenbank ist gerade durch eine andere Aktion belegt (etwa einen Preis-Abgleich). "
+                detail="Die Datenbank ist gerade durch eine andere Aktion belegt. "
                        "Restore abgebrochen, es wurde nichts geändert — bitte in einer Minute erneut versuchen.",
             ) from None
         if not _ist_backup_fehler(exc):
@@ -697,7 +701,9 @@ async def restore(file: UploadFile = File(...), confirm: str = Form("")):
     # ein Top-Level-Import wäre zirkulär.
     from app.main import _run_light_migrations
     try:
-        _run_light_migrations()
+        # #143: mit Zeitlimit — sonst wartet das erste ALTER unbegrenzt auf jede
+        # fremde offene Transaktion (siehe main._run_light_migrations).
+        _run_light_migrations(lock_timeout=_RESTORE_SPERR_ZEITLIMIT)
     except Exception as exc:  # noqa: BLE001
         # #136 NA1: Der Restore IST eingespielt — aber ohne die Anpassung kann die
         # App falsch arbeiten (Alt-Semantik) oder beim nächsten Start scheitern.

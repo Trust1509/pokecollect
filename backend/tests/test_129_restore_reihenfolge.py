@@ -627,7 +627,7 @@ def test_scheiternde_light_migrations_nach_restore_ehrliche_500(client, stand, m
     # sondern 500 mit klarer Meldung — die Daten SIND eingespielt.
     import app.main as main_mod
 
-    def scheitert():
+    def scheitert(**_):  # #143: der Restore übergibt lock_timeout
         raise RuntimeError("simuliert: Migration")
 
     monkeypatch.setattr(main_mod, "_run_light_migrations", scheitert)
@@ -888,5 +888,67 @@ def test_fremde_zeilensperre_gibt_503_statt_zu_haengen(client, stand):
     r = ergebnis["r"]
     assert r.status_code == 503, r.text
     assert "nichts geändert" in r.json()["detail"], r.text
-    assert ergebnis["dauer"] < 15, f"{ergebnis['dauer']:.1f} s"
+    # #143 NA1 (Blind- und Gegenprüfer: „12s" überlebte „< 15"): Das Zeitlimit von 5 s
+    # muss wirklich abgewartet und darf nicht wesentlich überschritten werden.
+    assert 4 <= ergebnis["dauer"] < 8, f"{ergebnis['dauer']:.1f} s"
     _stand_b_unveraendert(client, stand["karte_b"])
+
+
+def test_zeitlimit_bleibt_nicht_an_der_pool_verbindung(client, stand):
+    # #143 NA1 (Blind- und Gegenprüfer, gemessen): Mit SET statt SET LOCAL blieb
+    # lock_timeout = 5s nach dem Restore an einer Pool-Verbindung hängen — fremde
+    # Anfragen bekämen danach zufällig 55P03. Alle Pool-Verbindungen gleichzeitig ansehen.
+    from sqlalchemy import text
+
+    from app.database import engine
+
+    assert _restore(client, stand["zip_a"]).status_code == 200
+    offen = [engine.connect() for _ in range(engine.pool.size())]
+    try:
+        werte = [c.execute(text("SHOW lock_timeout")).scalar() for c in offen]
+    finally:
+        for c in offen:
+            c.close()
+    assert set(werte) == {"0"}, f"lock_timeout an Pool-Verbindungen: {werte}"
+
+
+def test_lesende_fremdsitzung_laesst_light_migrations_nicht_haengen(client, stand):
+    # #143 NA1 (Blind- und Gegenprüfer, gemessen: nach 20 s noch hängend): Nach dem
+    # Commit braucht jedes ALTER der Light-Migrations ACCESS EXCLUSIVE und wartete
+    # unbegrenzt auf eine fremde, nur LESENDE offene Transaktion — in der App etwa
+    # der Preis-Abgleich auf derselben Ereignisschleife, der so nie freikäme.
+    # Erwartet: nach dem Zeitlimit die ehrliche 500 „eingespielt, App neu starten".
+    import threading
+    import time
+
+    from sqlalchemy import text
+
+    from app.database import engine
+
+    ergebnis = {}
+    halter = engine.connect()
+    trans = halter.begin()
+    faden = None
+    try:
+        halter.execute(text("SELECT count(*) FROM pokemon_cards")).scalar()
+
+        def einspielen():
+            t0 = time.monotonic()
+            ergebnis["r"] = _restore(client, stand["zip_a"])
+            ergebnis["dauer"] = time.monotonic() - t0
+
+        faden = threading.Thread(target=einspielen)
+        faden.start()
+        faden.join(20)
+        hing = faden.is_alive()
+    finally:
+        trans.rollback()
+        halter.close()
+        if faden is not None:
+            faden.join(60)
+    assert not hing, "Restore hing länger als 20 s in den Light-Migrations"
+    r = ergebnis["r"]
+    assert r.status_code == 500, r.text
+    assert "eingespielt" in r.json()["detail"] and "neu starten" in r.json()["detail"], r.text
+    assert ergebnis["dauer"] < 12, f"{ergebnis['dauer']:.1f} s"
+    assert client.get(f"/api/v1/cards/{stand['karte_b']}").status_code == 404, "Restore wurde nicht eingespielt"

@@ -124,11 +124,18 @@ def _seed_sets():
         db.close()
 
 
-def _run_light_migrations():
+def _run_light_migrations(lock_timeout: str | None = None):
     """
     Fügt neue Spalten zu bestehenden Tabellen hinzu (kein Alembic im Einsatz).
     create_all legt nur fehlende Tabellen an, ändert aber keine bestehenden.
     Idempotent dank ADD COLUMN IF NOT EXISTS (PostgreSQL).
+
+    `lock_timeout` (#143): Jedes ALTER braucht ACCESS EXCLUSIVE — auch wenn es
+    nichts zu tun gibt — und wartet sonst unbegrenzt auf jede fremde offene
+    Transaktion, selbst eine nur lesende. Der Restore ruft das synchron auf der
+    Ereignisschleife auf; hält eine Coroutine derselben Schleife (Preis-Abgleich)
+    die Lesesperre, käme sie nie frei (vom Blind- und Gegenprüfer gemessen). Beim
+    App-Start bleibt es ohne Grenze (dort läuft nichts parallel).
     """
     stmts = [
         # bild_karte_url kam historisch per SQL-Migration – hier abgesichert,
@@ -337,6 +344,8 @@ def _run_light_migrations():
         "ALTER TABLE tcgdex_catalog ADD COLUMN IF NOT EXISTS image_pfad TEXT",
     ]
     with engine.begin() as conn:
+        if lock_timeout is not None:
+            conn.execute(text(f"SET LOCAL lock_timeout = '{lock_timeout}'"))
         for stmt in stmts:
             conn.execute(text(stmt))
 
