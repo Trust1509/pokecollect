@@ -1,0 +1,875 @@
+"""
+#129: Wiederherstellen — erst alles prüfen, dann Daten und Bilder ersetzen.
+
+Vorher ersetzte `/data/restore` zuerst die Tabellen, leerte danach den
+Bildordner und prüfte die Bild-Einträge erst beim Schreiben. Ein kaputter oder
+unsicherer Eintrag hinter dem ersten Bild ließ die Datenbank im Backup-Stand und
+den Bildordner leer zurück. Ein beschädigter `data.json`-Eintrag gab 500.
+
+Jeder Fall hier baut denselben Aufbau:
+- Stand A wird gesichert (echtes Backup über die API),
+- danach entsteht Stand B (eine weitere Karte und ein weiteres Bild),
+- ein beschädigtes Backup von Stand A wird eingespielt.
+Erwartet: 400 (nie 500), Stand B unverändert (Karte da, beide Bilder da und
+byte-gleich), keine Zwischenordner im Bildordner.
+
+Testdaten sind erfunden.
+"""
+
+import io
+import json
+import zipfile
+from pathlib import Path
+
+import pytest
+
+from app.config import settings
+
+BILD_A = "bild_a_129.jpg"
+BILD_B = "bild_b_129.jpg"
+INHALT_A = b"\xff\xd8\xff\xe0MARKER-129-BILD-A"
+INHALT_B = b"\xff\xd8\xff\xe0MARKER-129-BILD-B"
+
+
+def _bilder() -> Path:
+    return Path(settings.images_dir)
+
+
+def _restore(client, zip_bytes: bytes):
+    return client.post(
+        "/api/v1/data/restore",
+        files={"file": ("backup.zip", zip_bytes, "application/zip")},
+        data={"confirm": "JA_WIRKLICH"},
+    )
+
+
+def _zwischenordner() -> list[str]:
+    return sorted(p.name for p in _bilder().iterdir() if p.name.startswith(".restore"))
+
+
+@pytest.fixture()
+def stand(client):
+    """Stand A sichern, dann Stand B herstellen. Liefert das Backup von A."""
+    karten = []
+    r = client.post("/api/v1/cards", json={"kartenname": "Stand-A-Karte-129"})
+    assert r.status_code == 201, r.text
+    karten.append(r.json()["id"])
+    (_bilder() / BILD_A).write_bytes(INHALT_A)
+
+    backup = client.get("/api/v1/data/backup")
+    assert backup.status_code == 200
+    zip_a = backup.content
+
+    r = client.post("/api/v1/cards", json={"kartenname": "Stand-B-Karte-129"})
+    assert r.status_code == 201, r.text
+    karte_b = r.json()["id"]
+    karten.append(karte_b)
+    (_bilder() / BILD_B).write_bytes(INHALT_B)
+
+    yield {"zip_a": zip_a, "karte_b": karte_b}
+
+    for kid in karten:
+        client.delete(f"/api/v1/cards/{kid}")
+    for name in (BILD_A, BILD_B):
+        (_bilder() / name).unlink(missing_ok=True)
+
+
+def _stand_b_unveraendert(client, karte_b: int):
+    r = client.get(f"/api/v1/cards/{karte_b}")
+    assert r.status_code == 200, "Datenbank wurde trotz Ablehnung ersetzt (Karte aus Stand B fehlt)"
+    assert (_bilder() / BILD_A).read_bytes() == INHALT_A, "Bild aus Stand A verändert oder gelöscht"
+    assert (_bilder() / BILD_B).read_bytes() == INHALT_B, "Bildordner wurde trotz Ablehnung geleert"
+    # setval ist nicht transaktional: Nach einem Rückrollen müssen die
+    # Sequenzen wieder zum alten Tabellenstand passen (im Lauf gemessen).
+    r = client.post("/api/v1/cards", json={"kartenname": "Nach-Ablehnung-129"})
+    assert r.status_code == 201, f"INSERT nach abgelehntem Restore kollidiert (Sequenz?): {r.text}"
+    client.delete(f"/api/v1/cards/{r.json()['id']}")
+    assert _zwischenordner() == [], f"Zwischenordner blieb liegen: {_zwischenordner()}"
+
+
+def _umbauen(zip_bytes: bytes, extra=None, ersetze_data_json=None, gespeichert=False) -> bytes:
+    """Backup neu packen; `extra` = Liste (ZipInfo|name, bytes) hinter den Originaleinträgen."""
+    art = zipfile.ZIP_STORED if gespeichert else zipfile.ZIP_DEFLATED
+    buf = io.BytesIO()
+    with zipfile.ZipFile(io.BytesIO(zip_bytes)) as zin, zipfile.ZipFile(buf, "w", art) as zout:
+        for info in zin.infolist():
+            daten = zin.read(info.filename)
+            if info.filename == "data.json" and ersetze_data_json is not None:
+                daten = ersetze_data_json
+            zout.writestr(info.filename, daten, compress_type=art)
+        for name, daten in extra or []:
+            zout.writestr(name, daten, compress_type=art)
+    return buf.getvalue()
+
+
+def _byte_kippen(zip_bytes: bytes, marker: bytes) -> bytes:
+    """Ein Byte im gespeicherten (unkomprimierten) Inhalt kippen → CRC-Fehler beim Lesen."""
+    assert zip_bytes.count(marker) == 1, "Marker muss genau einmal im ZIP stehen"
+    kaputt = marker[:-1] + bytes([marker[-1] ^ 0x01])
+    return zip_bytes.replace(marker, kaputt)
+
+
+# ── Ablehnungen: 400, Stand B bleibt ─────────────────────────────────────────
+
+
+def test_unsicherer_bildpfad_hinter_gueltigem_bild_aendert_nichts(client, stand):
+    zip_bytes = _umbauen(stand["zip_a"], extra=[("images/../boese_129.txt", b"x")])
+    r = _restore(client, zip_bytes)
+    assert r.status_code == 400, r.text
+    _stand_b_unveraendert(client, stand["karte_b"])
+    assert not (_bilder().parent / "boese_129.txt").exists()
+
+
+
+def test_bild_mit_crc_fehler_aendert_nichts(client, stand):
+    marker = b"MARKER-129-KAPUTT"
+    zip_bytes = _umbauen(stand["zip_a"], extra=[("images/kaputt_129.jpg", b"\xff\xd8" + marker)], gespeichert=True)
+    zip_bytes = _byte_kippen(zip_bytes, marker)
+    r = _restore(client, zip_bytes)
+    assert r.status_code == 400, r.text
+    _stand_b_unveraendert(client, stand["karte_b"])
+
+
+def _als_verschluesselt_markieren(zip_bytes: bytes, name: str) -> bytes:
+    """Bit 0 der Flags („verschlüsselt") im lokalen Kopf UND im Zentralverzeichnis setzen.
+
+    `writestr` setzt ein vorher gesetztes Bit zurück (gemessen), deshalb direkt in
+    den Bytes: Der Name steht im lokalen Kopf ab Versatz 30, im Zentralverzeichnis
+    ab Versatz 46; das Flag-Feld liegt bei 6 bzw. 8.
+    """
+    roh = bytearray(zip_bytes)
+    ziel = name.encode("utf-8")
+    gesetzt = 0
+    start = 0
+    while (idx := roh.find(ziel, start)) != -1:
+        if roh[idx - 30:idx - 26] == b"PK\x03\x04":
+            roh[idx - 30 + 6] |= 0x01
+            gesetzt += 1
+        elif roh[idx - 46:idx - 42] == b"PK\x01\x02":
+            roh[idx - 46 + 8] |= 0x01
+            gesetzt += 1
+        start = idx + 1
+    assert gesetzt == 2, f"Flag nur {gesetzt}-mal gesetzt"
+    markiert = bytes(roh)
+    info = zipfile.ZipFile(io.BytesIO(markiert)).getinfo(name)
+    assert info.flag_bits & 0x01, "Markierung kommt beim Lesen nicht an"
+    return markiert
+
+
+def test_verschluesselter_bildeintrag_aendert_nichts(client, stand):
+    name = "images/verschluesselt_129.jpg"
+    zip_bytes = _umbauen(stand["zip_a"], extra=[(name, b"\xff\xd8geheim")])
+    zip_bytes = _als_verschluesselt_markieren(zip_bytes, name)
+    r = _restore(client, zip_bytes)
+    assert r.status_code == 400, r.text
+    _stand_b_unveraendert(client, stand["karte_b"])
+
+
+def test_data_json_mit_crc_fehler_gibt_400(client, stand):
+    payload = json.loads(zipfile.ZipFile(io.BytesIO(stand["zip_a"])).read("data.json"))
+    payload["marker_129"] = "MARKER-129-DATAJSON"
+    roh = json.dumps(payload).encode("utf-8")
+    zip_bytes = _byte_kippen(
+        _umbauen(stand["zip_a"], ersetze_data_json=roh, gespeichert=True), b"MARKER-129-DATAJSON"
+    )
+    r = _restore(client, zip_bytes)
+    assert r.status_code == 400, r.text
+    _stand_b_unveraendert(client, stand["karte_b"])
+
+
+def test_tabellenfehler_gibt_400_und_aendert_nichts(client, stand):
+    # Zwei Karten mit derselben id → Eindeutigkeitsverletzung beim Einspielen.
+    payload = json.loads(zipfile.ZipFile(io.BytesIO(stand["zip_a"])).read("data.json"))
+    zeilen = payload["tables"]["pokemon_cards"]
+    assert zeilen, "Backup ohne Karten — Aufbau stimmt nicht"
+    zeilen.append(dict(zeilen[0]))
+    zip_bytes = _umbauen(stand["zip_a"], ersetze_data_json=json.dumps(payload).encode("utf-8"))
+    r = _restore(client, zip_bytes)
+    assert r.status_code == 400, r.text
+    _stand_b_unveraendert(client, stand["karte_b"])
+
+
+def test_ablehnung_nennt_keine_datenbank_interna(client, stand):
+    payload = json.loads(zipfile.ZipFile(io.BytesIO(stand["zip_a"])).read("data.json"))
+    zeilen = payload["tables"]["pokemon_cards"]
+    zeilen.append(dict(zeilen[0]))
+    r = _restore(client, _umbauen(stand["zip_a"], ersetze_data_json=json.dumps(payload).encode("utf-8")))
+    assert r.status_code == 400, r.text
+    detail = r.json()["detail"]
+    assert isinstance(detail, str)
+    for intern in ("duplicate key", "psycopg", "INSERT", "pokemon_cards_pkey", "sqlalchemy"):
+        assert intern not in detail, f"Datenbank-Interna in der Antwort: {detail}"
+
+
+# ── Erfolg: Stand A kommt zurück, Bildordner sauber ──────────────────────────
+
+
+def test_gueltiges_backup_ersetzt_daten_und_bilder(client, stand):
+    r = _restore(client, stand["zip_a"])
+    assert r.status_code == 200, r.text
+    assert client.get(f"/api/v1/cards/{stand['karte_b']}").status_code == 404, "Karte aus Stand B blieb"
+    assert (_bilder() / BILD_A).read_bytes() == INHALT_A
+    assert not (_bilder() / BILD_B).exists(), "Bild aus Stand B blieb nach dem Ersetzen liegen"
+    assert _zwischenordner() == [], f"Zwischenordner blieb liegen: {_zwischenordner()}"
+
+
+def test_unterordner_im_backup_kommen_zurueck(client, stand):
+    zip_bytes = _umbauen(stand["zip_a"], extra=[("images/unter_129/tief/bild.jpg", INHALT_A)])
+    r = _restore(client, zip_bytes)
+    assert r.status_code == 200, r.text
+    try:
+        assert (_bilder() / "unter_129" / "tief" / "bild.jpg").read_bytes() == INHALT_A
+        assert r.json()["images"] >= 2
+    finally:
+        import shutil
+
+        shutil.rmtree(_bilder() / "unter_129", ignore_errors=True)
+
+
+
+
+def test_dateiname_zugleich_ordner_gibt_400(client, stand):
+    zip_bytes = _umbauen(stand["zip_a"], extra=[("images/doppelt_129", b"x"), ("images/doppelt_129/b.jpg", b"y")])
+    r = _restore(client, zip_bytes)
+    assert r.status_code == 400, r.text
+    _stand_b_unveraendert(client, stand["karte_b"])
+
+
+# ── Nacharbeit 1 (Panel-Funde): jede Ablehnung 400/409/507, nie 500 ──────────
+
+
+def _payload(zip_bytes: bytes) -> dict:
+    return json.loads(zipfile.ZipFile(io.BytesIO(zip_bytes)).read("data.json"))
+
+
+def _datenstrom_kippen(zip_bytes: bytes, name: str) -> bytes:
+    """Ein Byte mitten im KOMPRIMIERTEN Datenstrom eines Eintrags kippen."""
+    info = zipfile.ZipFile(io.BytesIO(zip_bytes)).getinfo(name)
+    roh = bytearray(zip_bytes)
+    o = info.header_offset
+    assert roh[o:o + 4] == b"PK\x03\x04"
+    start = o + 30 + int.from_bytes(roh[o + 26:o + 28], "little") + int.from_bytes(roh[o + 28:o + 30], "little")
+    roh[start + info.compress_size // 2] ^= 0xFF
+    return bytes(roh)
+
+
+def _mit_kompression(zip_bytes: bytes, name: str, daten: bytes, art: int) -> bytes:
+    buf = io.BytesIO()
+    with zipfile.ZipFile(io.BytesIO(zip_bytes)) as zin, zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zout:
+        for info in zin.infolist():
+            zout.writestr(info.filename, zin.read(info.filename))
+        zout.writestr(name, daten, compress_type=art)
+    return buf.getvalue()
+
+
+def test_nul_in_einem_text_gibt_400(client, stand):
+    payload = _payload(stand["zip_a"])
+    payload["tables"]["pokemon_cards"][0]["kartenname"] = "Null\x00Karte"
+    r = _restore(client, _umbauen(stand["zip_a"], ersetze_data_json=json.dumps(payload).encode("utf-8")))
+    assert r.status_code == 400, r.text
+    _stand_b_unveraendert(client, stand["karte_b"])
+
+
+@pytest.mark.parametrize("art", [zipfile.ZIP_LZMA, zipfile.ZIP_BZIP2], ids=["lzma", "bzip2"])
+def test_kaputter_datenstrom_lzma_bzip2_gibt_400(client, stand, art):
+    name = "images/strom_129.jpg"
+    zip_bytes = _mit_kompression(stand["zip_a"], name, b"\xff\xd8" + b"STROM-129-" * 5000, art)
+    r = _restore(client, _datenstrom_kippen(zip_bytes, name))
+    assert r.status_code == 400, r.text
+    _stand_b_unveraendert(client, stand["karte_b"])
+
+
+def test_zu_langer_bildname_gibt_400(client, stand):
+    # Genau 256 Bytes — eins über der Grenze (NA2: vorher 260, die Lücke 256–259 war offen).
+    r = _restore(client, _umbauen(stand["zip_a"], extra=[("images/" + "n" * 252 + ".jpg", b"x")]))
+    assert r.status_code == 400, r.text
+    _stand_b_unveraendert(client, stand["karte_b"])
+
+
+def test_bildname_genau_255_bytes_wird_angenommen(client, stand):
+    name = "m" * 251 + ".jpg"
+    r = _restore(client, _umbauen(stand["zip_a"], extra=[("images/" + name, INHALT_A)]))
+    try:
+        assert r.status_code == 200, r.text
+        assert (_bilder() / name).read_bytes() == INHALT_A
+    finally:
+        (_bilder() / name).unlink(missing_ok=True)
+
+
+def test_bildordner_selbst_als_eintrag_gibt_400(client, stand):
+    r = _restore(client, _umbauen(stand["zip_a"], extra=[("images/.", b"x")]))
+    assert r.status_code == 400, r.text
+    _stand_b_unveraendert(client, stand["karte_b"])
+
+
+def test_data_json_doppelt_gibt_400(client, stand):
+    import warnings
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")  # zipfile warnt bei doppelten Namen
+        # Eine GÜLTIGE zweite data.json: sonst lehnte schon die Strukturprüfung
+        # ab, und der Test bestünde auch ohne die Prüfung auf Mehrdeutigkeit
+        # (Rot-Beweis gegen den Stand der Erstrunde gemessen).
+        zweite = zipfile.ZipFile(io.BytesIO(stand["zip_a"])).read("data.json")
+        zip_bytes = _umbauen(stand["zip_a"], extra=[("data.json", zweite)])
+    r = _restore(client, zip_bytes)
+    assert r.status_code == 400, r.text
+    _stand_b_unveraendert(client, stand["karte_b"])
+
+
+def test_tief_verschachteltes_json_gibt_400(client, stand):
+    r = _restore(client, _umbauen(stand["zip_a"], ersetze_data_json=b"[" * 100_000 + b"]" * 100_000))
+    assert r.status_code == 400, r.text
+    _stand_b_unveraendert(client, stand["karte_b"])
+
+
+def test_zu_wenig_platz_gibt_507(client, stand, monkeypatch):
+    import collections
+
+    import app.api.v1.data as data_api
+
+    # Ein gut komprimierbares Bild: entpackt viel größer als gepackt. Frei ist
+    # genau ein Byte zu wenig für die ENTPACKTE Summe — so wird auch eine
+    # Rechnung mit compress_size, total oder used rot (Mutationsprobe NA2).
+    zip_bytes = _umbauen(stand["zip_a"], extra=[("images/gross_129.jpg", b"\xff\xd8" + b"0" * 200_000)])
+    bilder = [i for i in zipfile.ZipFile(io.BytesIO(zip_bytes)).infolist() if i.filename.startswith("images/")]
+    entpackt = sum(i.file_size for i in bilder)
+    assert entpackt > 10 * sum(i.compress_size for i in bilder)
+    nutzung = collections.namedtuple("nutzung", "total used free")
+    monkeypatch.setattr(data_api.shutil, "disk_usage", lambda _p: nutzung(10**15, 10**15 - entpackt + 1, entpackt - 1))
+    r = _restore(client, zip_bytes)
+    assert r.status_code == 507, r.text
+    _stand_b_unveraendert(client, stand["karte_b"])
+    # Genau genug Platz → kein 507.
+    monkeypatch.setattr(data_api.shutil, "disk_usage", lambda _p: nutzung(10**15, 10**15 - entpackt, entpackt))
+    r = _restore(client, zip_bytes)
+    try:
+        assert r.status_code == 200, r.text
+    finally:
+        (_bilder() / "gross_129.jpg").unlink(missing_ok=True)
+
+
+def _bildordner_liste() -> list[str]:
+    return sorted(p.relative_to(_bilder()).as_posix() for p in _bilder().rglob("*"))
+
+
+def test_tausch_scheitert_mittendrin_alles_zurueck(client, stand, monkeypatch):
+    # Der zweite Teil des Tauschs (Zwischenordner → oben) scheitert beim
+    # ZWEITEN rename, etwa an voller Platte — ein Bild, das nur im Backup
+    # steht, ist dann schon oben (NA2: sonst liefe die erste Hälfte des
+    # Zurücknehmens nie). Erwartet: Bildordner GENAU wie vorher (ganze Liste),
+    # Datenbank zurückgerollt, keine Reste. Ein Server-Fehler bleibt ein
+    # Server-Fehler (500); der TestClient reicht ihn als Ausnahme durch.
+    import errno
+    import pathlib
+
+    zip_bytes = _umbauen(stand["zip_a"], extra=[("images/aaa_nur_im_backup_129.jpg", INHALT_A)])
+    vorher = _bildordner_liste()
+    original = pathlib.Path.rename
+    aus_zwischen = []
+
+    def scheitert(self, ziel):
+        if self.parent.name.startswith(".restore-neu-") and not Path(ziel).parent.name.startswith(".restore-"):
+            aus_zwischen.append(self.name)
+            if len(aus_zwischen) == 2:
+                raise OSError(errno.ENOSPC, "simuliert: Platte voll")
+        return original(self, ziel)
+
+    monkeypatch.setattr(pathlib.Path, "rename", scheitert)
+    with pytest.raises(OSError, match="simuliert"):
+        _restore(client, zip_bytes)
+    monkeypatch.setattr(pathlib.Path, "rename", original)
+    assert len(aus_zwischen) == 2, f"Simulation griff nicht wie gedacht: {aus_zwischen}"
+    assert _bildordner_liste() == vorher, "Bildordner nach dem Zurücknehmen nicht wie vorher"
+    _stand_b_unveraendert(client, stand["karte_b"])
+
+
+def test_zuruecknehmen_scheitert_ehrliche_500_und_reste_bleiben(client, stand, monkeypatch):
+    # Doppelfehler: der Tausch scheitert UND das Zurücktauschen auch. Dann darf
+    # die Antwort nicht „nichts geändert" sagen, und die Ordner mit den Bildern
+    # bleiben liegen (NA2).
+    import errno
+    import pathlib
+    import shutil
+
+    original = pathlib.Path.rename
+
+    def scheitert(self, ziel):
+        quelle, ziel_eltern = self.parent.name, Path(ziel).parent.name
+        if quelle.startswith(".restore-neu-") and not ziel_eltern.startswith(".restore-"):
+            raise OSError(errno.ENOSPC, "simuliert: Tausch")
+        if quelle.startswith(".restore-alt-"):
+            raise OSError(errno.EIO, "simuliert: Zurücktauschen")
+        return original(self, ziel)
+
+    monkeypatch.setattr(pathlib.Path, "rename", scheitert)
+    r = _restore(client, stand["zip_a"])
+    monkeypatch.setattr(pathlib.Path, "rename", original)
+    reste = _zwischenordner()
+    try:
+        assert r.status_code == 500, r.text
+        assert "von Hand" in r.json()["detail"]
+        assert "nichts geändert" not in r.json()["detail"]
+        assert any(n.startswith(".restore-alt-") for n in reste), reste
+        # #136: auch der Zwischenordner (neue Bilder) bleibt — so sagt es die 500-Meldung.
+        assert any(n.startswith(".restore-neu-") for n in reste), reste
+        alt = _bilder() / next(n for n in reste if n.startswith(".restore-alt-"))
+        assert (alt / BILD_B).read_bytes() == INHALT_B, "alter Bestand nicht im Alt-Ordner erhalten"
+        assert client.get(f"/api/v1/cards/{stand['karte_b']}").status_code == 200, "Datenbank nicht zurückgerollt"
+    finally:
+        # Aufräumen wie ein Mensch: alten Bestand zurück, Reste weg.
+        for name in reste:
+            ordner = _bilder() / name
+            if name.startswith(".restore-alt-"):
+                for kind in ordner.iterdir():
+                    ziel = _bilder() / kind.name
+                    if not ziel.exists():
+                        kind.rename(ziel)
+            shutil.rmtree(ordner, ignore_errors=True)
+
+
+def test_fruehe_ablehnung_dreht_sequenzen_nicht_zurueck(client, stand):
+    # Die Reparatur der Sequenzen läuft nur, wenn setval gelaufen ist (NA2).
+    # Eine frühe Ablehnung darf eine Sequenz, die über MAX(id) steht, nicht
+    # zurückdrehen — sonst würden IDs gelöschter Karten wiederverwendet.
+    # besessen: Nicht-besessene Karten (Pokédex-Platzhalter) lassen sich nicht
+    # löschen — ein still gescheitertes Löschen ließ den Test auch gegen den
+    # Mutanten „immer reparieren" grün (Mutationsprobe NA2).
+    r = client.post("/api/v1/cards", json={"kartenname": "Geloescht-129", "besessen": True})
+    geloescht = r.json()["id"]
+    assert client.delete(f"/api/v1/cards/{geloescht}").status_code == 204
+    marker = b"MARKER-129-SEQ"
+    zip_bytes = _byte_kippen(
+        _umbauen(stand["zip_a"], extra=[("images/seq_129.jpg", b"\xff\xd8" + marker)], gespeichert=True), marker
+    )
+    assert _restore(client, zip_bytes).status_code == 400
+    r = client.post("/api/v1/cards", json={"kartenname": "Nach-Seq-129"})
+    try:
+        assert r.json()["id"] > geloescht, "Sequenz wurde zurückgedreht — ID einer gelöschten Karte wiederverwendet"
+    finally:
+        client.delete(f"/api/v1/cards/{r.json()['id']}")
+
+
+def _zentralkopf_aendern(zip_bytes: bytes, name: str, versatz: int, wert: bytes, namens_ersatz=None) -> bytes:
+    """Ein Feld im Zentralverzeichnis-Eintrag von `name` überschreiben (Versatz ab Signatur)."""
+    roh = bytearray(zip_bytes)
+    ziel = name.encode("utf-8")
+    idx = roh.rfind(ziel)
+    kopf = idx - 46
+    assert roh[kopf:kopf + 4] == b"PK\x01\x02", "Zentralkopf nicht gefunden"
+    roh[kopf + versatz:kopf + versatz + len(wert)] = wert
+    if namens_ersatz is not None:
+        roh[idx:idx + len(namens_ersatz)] = namens_ersatz
+    return bytes(roh)
+
+
+def test_zip_mit_unbekannter_version_gibt_400(client, stand):
+    # Versatz 6: „version needed to extract" — 9.9 kennt zipfile nicht und wirft
+    # im KONSTRUKTOR NotImplementedError (NA2, vom Blindprüfer gefunden).
+    zip_bytes = _zentralkopf_aendern(stand["zip_a"], "data.json", 6, (99).to_bytes(2, "little"))
+    r = _restore(client, zip_bytes)
+    assert r.status_code == 400, r.text
+    _stand_b_unveraendert(client, stand["karte_b"])
+
+
+def test_zip_mit_kaputtem_utf8_namen_gibt_400(client, stand):
+    # Versatz 8: Flags — Bit 11 sagt „Name ist UTF-8"; ein 0xFF im Namen ist kein
+    # UTF-8 → UnicodeDecodeError im Konstruktor (NA2).
+    name = "images/x_129.jpg"
+    zip_bytes = _umbauen(stand["zip_a"], extra=[(name, b"x")])
+    flags = zipfile.ZipFile(io.BytesIO(zip_bytes)).getinfo(name).flag_bits | 0x800
+    zip_bytes = _zentralkopf_aendern(zip_bytes, name, 8, flags.to_bytes(2, "little"), namens_ersatz=b"images/x\xff")
+    r = _restore(client, zip_bytes)
+    assert r.status_code == 400, r.text
+    _stand_b_unveraendert(client, stand["karte_b"])
+
+
+def test_data_json_ueber_der_grenze_wird_nicht_gelesen(client, stand, monkeypatch):
+    # data.json geht in den Speicher; ihre angegebene entpackte Größe ist nach
+    # oben begrenzt (NA2). Die Grenze für den Test klein setzen, statt 500 MB zu
+    # bauen; gelesen werden darf dann gar nichts.
+    import app.api.v1.data as data_api
+
+    gelesen = []
+    original = data_api._lese_eintrag
+    grenze = data_api._DATA_JSON_MAX_BYTES
+    monkeypatch.setattr(data_api, "_DATA_JSON_MAX_BYTES", 10)
+    monkeypatch.setattr(data_api, "_lese_eintrag", lambda zf, info, ziel=None: gelesen.append(info.filename) or original(zf, info, ziel))
+    r = _restore(client, stand["zip_a"])
+    monkeypatch.setattr(data_api, "_DATA_JSON_MAX_BYTES", grenze)
+    monkeypatch.setattr(data_api, "_lese_eintrag", original)
+    assert r.status_code == 400, r.text
+    assert "data.json" in r.json()["detail"]
+    assert "data.json" not in gelesen, "data.json wurde trotz Grenze gelesen"
+    _stand_b_unveraendert(client, stand["karte_b"])
+
+
+def test_commit_scheitert_nach_dem_tausch_alles_zurueck(client, stand, monkeypatch):
+    # Der Tausch ist durch, dann scheitert der Commit am Server (Verbindung
+    # verloren). Erwartet: Datenbank unverändert, Bilder genau zurückgetauscht,
+    # keine Reste — und KEIN 400 „Backup passt nicht" (NA2: ein Serverfehler
+    # bleibt ein Serverfehler, der TestClient reicht ihn als Ausnahme durch).
+    import psycopg2
+    from sqlalchemy.exc import OperationalError
+
+    from app.database import engine
+
+    original = engine.dialect.do_commit
+    gescheitert = []
+
+    def commit_scheitert(dbapi_connection):
+        # Am Treiber, damit SQLAlchemy den Fehler selbst verpackt und den
+        # Transaktionszustand richtig führt. Nur der ERSTE Commit (der des
+        # Restore) scheitert; die Reparatur der Sequenzen danach geht durch.
+        if not gescheitert:
+            gescheitert.append(1)
+            raise psycopg2.OperationalError("simuliert: Verbindung beim Commit verloren")
+        return original(dbapi_connection)
+
+    vorher = _bildordner_liste()
+    monkeypatch.setattr(engine.dialect, "do_commit", commit_scheitert)
+    with pytest.raises(OperationalError, match="simuliert"):
+        _restore(client, stand["zip_a"])
+    # Nur diesen Patch zurücknehmen — monkeypatch.undo() nähme auch den
+    # autouse-Netzschutz aus conftest.py zurück (NA2, Blindprüfer).
+    monkeypatch.setattr(engine.dialect, "do_commit", original)
+    assert gescheitert, "Commit-Simulation griff nicht"
+    assert _bildordner_liste() == vorher
+    _stand_b_unveraendert(client, stand["karte_b"])
+
+
+def test_reste_eines_abgestuerzten_restore_verweigern_und_kommen_ins_backup(client, stand):
+    # Stirbt der Prozess mitten im Tausch, bleiben Ordner liegen, die die
+    # einzigen Kopien von Bildern sein können. Sie verschwinden nicht still:
+    # das nächste Restore verweigert (409), das Backup nimmt sie mit.
+    rest = _bilder() / (".restore-alt-" + "a" * 32)
+    rest.mkdir()
+    (rest / "gerettet.jpg").write_bytes(INHALT_A)
+    try:
+        r = _restore(client, stand["zip_a"])
+        assert r.status_code == 409, r.text
+        assert rest.name in r.json()["detail"]
+        assert (rest / "gerettet.jpg").read_bytes() == INHALT_A
+        r = client.get(f"/api/v1/cards/{stand['karte_b']}")
+        assert r.status_code == 200, "Datenbank trotz 409 ersetzt"
+        zf = zipfile.ZipFile(io.BytesIO(client.get("/api/v1/data/backup").content))
+        assert f"images/{rest.name}/gerettet.jpg" in zf.namelist()
+    finally:
+        import shutil
+
+        shutil.rmtree(rest, ignore_errors=True)
+
+
+# ── #136: Restfunde ──────────────────────────────────────────────────────────
+
+
+def _naechste_karten_id_nach_loeschen(client) -> int:
+    """Karte anlegen und löschen: die Sequenz steht danach ÜBER MAX(id)."""
+    r = client.post("/api/v1/cards", json={"kartenname": "Geloescht-136", "besessen": True})
+    kid = r.json()["id"]
+    assert client.delete(f"/api/v1/cards/{kid}").status_code == 204
+    return kid
+
+
+def _neue_karte_id(client) -> int:
+    r = client.post("/api/v1/cards", json={"kartenname": "Nach-136"})
+    assert r.status_code == 201, r.text
+    return r.json()["id"]
+
+
+def test_fehler_nach_setval_setzt_sequenzen_genau_zurueck(client, stand, monkeypatch):
+    # Vorher: Reparatur auf MAX(id) — eine Sequenz über MAX (gelöschte neueste
+    # Karte) wurde zurückgedreht, IDs wiederverwendet; und ein Fehler MITTEN in
+    # der setval-Schleife wurde gar nicht repariert. Jetzt: genauer Stand von vorher.
+    import app.api.v1.data as data_api
+
+    geloescht = _naechste_karten_id_nach_loeschen(client)
+    echt = data_api._sequenzen_nachziehen
+
+    def setval_dann_fehler(conn):
+        echt(conn)  # alle Sequenzen stehen jetzt auf dem Backup-Stand …
+        raise ValueError("simuliert: Fehler nach setval")  # … dann scheitert der Rest
+
+    vorher = data_api._sequenzen_merken()
+    monkeypatch.setattr(data_api, "_sequenzen_nachziehen", setval_dann_fehler)
+    r = _restore(client, stand["zip_a"])
+    monkeypatch.setattr(data_api, "_sequenzen_nachziehen", echt)
+    assert r.status_code == 400, r.text
+    # #136 NA1 (Blindprüfer): direkt vergleichen, BEVOR irgendein Helfer eine ID
+    # verbraucht — sonst blieb das alte Verhalten „zurück auf MAX(id)" grün.
+    assert data_api._sequenzen_merken() == vorher, "Sequenzen nicht genau auf den Stand von vorher"
+    neu = _neue_karte_id(client)
+    assert neu > geloescht, f"Sequenz zurückgedreht: neue id {neu}, gelöschte {geloescht}"
+    _stand_b_unveraendert(client, stand["karte_b"])
+
+
+def _karten_sequenz():
+    import app.api.v1.data as data_api
+
+    return next((seq, v) for seq, v in data_api._sequenzen_merken().items() if v[0] == "pokemon_cards")
+
+
+def test_zuruecksetzen_geht_nie_unter_max_id(client, stand):
+    # Mutationsprobe #136: ohne den MAX-Wächter blieb alles grün. Ein Stand von
+    # vorher, der UNTER der inzwischen höchsten id liegt (jemand fügte ein),
+    # darf nicht wiederhergestellt werden — sonst kollidiert der nächste INSERT.
+    import app.api.v1.data as data_api
+
+    seq, (tabelle, spalte, _letzter, _gerufen) = _karten_sequenz()
+    hoechste = _neue_karte_id(client)
+    assert data_api._sequenzen_zuruecksetzen({seq: (tabelle, spalte, 1, True)}) is True
+    assert _neue_karte_id(client) > hoechste
+
+
+def test_zuruecksetzen_beachtet_is_called(client, stand):
+    # Mutationsprobe #136: is_called ignoriert blieb grün. Stand (MAX, nicht
+    # gerufen) hieße „nächster Wert = MAX" — Kollision; der Wächter muss heben.
+    import app.api.v1.data as data_api
+
+    seq, (tabelle, spalte, _letzter, _gerufen) = _karten_sequenz()
+    hoechste = _neue_karte_id(client)
+    assert data_api._sequenzen_zuruecksetzen({seq: (tabelle, spalte, hoechste, False)}) is True
+    assert _neue_karte_id(client) > hoechste
+
+
+def test_scheiterndes_zuruecksetzen_meldet_ehrlich_500(client, stand, monkeypatch):
+    # #136 NA1: Vorher blieb es bei einer Logzeile und der Antwort „Es wurde
+    # nichts geändert", obwohl ID-Zähler auf dem Backup-Stand stehen konnten.
+    import app.api.v1.data as data_api
+
+    echt = data_api._sequenzen_nachziehen
+
+    def setval_dann_fehler(conn):
+        echt(conn)
+        raise ValueError("simuliert: Fehler nach setval")
+
+    echt_zurueck = data_api._sequenzen_zuruecksetzen
+    monkeypatch.setattr(data_api, "_sequenzen_nachziehen", setval_dann_fehler)
+    monkeypatch.setattr(data_api, "_sequenzen_zuruecksetzen", lambda stand: False)
+    from app.database import engine
+
+    try:
+        r = _restore(client, stand["zip_a"])
+        # gezielt zurück, nicht monkeypatch.undo() (nähme den conftest-Netzschutz mit)
+        monkeypatch.setattr(data_api, "_sequenzen_nachziehen", echt)
+        monkeypatch.setattr(data_api, "_sequenzen_zuruecksetzen", echt_zurueck)
+        assert r.status_code == 500, r.text
+        detail = r.json()["detail"]
+        assert "ID-Zähler" in detail and "nichts geändert" not in detail
+        # NA2: kein Rat zum Neustart — der Start zieht die Zähler nicht nach.
+        assert "neu starten" not in detail
+        assert client.get(f"/api/v1/cards/{stand['karte_b']}").status_code == 200, "Daten nicht im alten Stand"
+    finally:
+        # Die Zähler stehen hier absichtlich auf dem Backup-Stand — für die
+        # Folgetests auf MAX(id) heilen, auch wenn eine Prüfung oben scheitert (NA2).
+        monkeypatch.setattr(data_api, "_sequenzen_nachziehen", echt)
+        with engine.begin() as conn:
+            echt(conn)
+
+
+def test_zuruecksetzen_meldet_eine_kaputte_sequenz_und_setzt_die_anderen(client, stand):
+    # NA2 (Blindprüfer): Dass die ECHTE Funktion bei einem Fehler False liefert,
+    # prüfte kein Test (Mutante „immer True" überlebte). Eine Sequenz, die es
+    # nicht gibt, darf die übrigen nicht aufhalten.
+    import app.api.v1.data as data_api
+
+    seq, wert = _karten_sequenz()
+    vorher = data_api._sequenzen_merken()[seq]
+    kaputt = {"public.gibt_es_nicht_136_seq": ("pokemon_cards", "id", 1, True), seq: wert}
+    assert data_api._sequenzen_zuruecksetzen(kaputt) is False
+    assert data_api._sequenzen_merken()[seq] == vorher
+
+
+def test_zuruecksetzen_wartet_nicht_endlos_auf_eine_sperre(client, stand):
+    # NA2 (Blindprüfer, gemessen): Hält eine fremde Transaktion eine Schreibsperre
+    # auf der Tabelle, wartete das Zurücksetzen ohne Zeitlimit — und mit ihm die
+    # ganze App (restore ist synchron auf der Ereignisschleife). Jetzt: Zeitlimit,
+    # dann False (→ ehrliche 500).
+    import time
+
+    from sqlalchemy import text
+
+    import app.api.v1.data as data_api
+    from app.database import engine
+
+    seq, wert = _karten_sequenz()
+    halter = engine.connect()
+    trans = halter.begin()
+    try:
+        halter.execute(text("INSERT INTO pokemon_cards (kartenname, besessen, wunschliste, im_pokedex) "
+                            "VALUES ('Halter-136', false, false, false)"))
+        start = time.monotonic()
+        ergebnis = data_api._sequenzen_zuruecksetzen({seq: wert})
+        dauer = time.monotonic() - start
+    finally:
+        trans.rollback()
+        halter.close()
+    assert ergebnis is False, "trotz gehaltener Sperre als gelungen gemeldet"
+    assert dauer < 60, f"wartete {dauer:.0f} s — kein Zeitlimit?"
+
+
+def test_doppelfehler_nennt_auch_die_zaehler(client, stand, monkeypatch):
+    # NA2 (Blindprüfer): scheitern Bild-Rücktausch UND Zähler, nannte die
+    # Meldung nur die Bilder.
+    import app.api.v1.data as data_api
+
+    monkeypatch.setattr(data_api._Tausch, "zuruecknehmen", lambda self: False)
+    monkeypatch.setattr(data_api, "_sequenzen_zuruecksetzen", lambda stand: False)
+
+    def tausch_scheitert(self):
+        raise OSError("simuliert: Tausch")
+
+    monkeypatch.setattr(data_api._Tausch, "tauschen", tausch_scheitert)
+    import shutil
+
+    from app.database import engine
+
+    try:
+        r = _restore(client, stand["zip_a"])
+        assert r.status_code == 500, r.text
+        assert "Bildordner" in r.json()["detail"] and "ID-Zähler" in r.json()["detail"]
+    finally:
+        for n in _zwischenordner():
+            shutil.rmtree(_bilder() / n, ignore_errors=True)
+        with engine.begin() as conn:  # Zähler stehen absichtlich auf dem Backup-Stand → heilen
+            data_api._sequenzen_nachziehen(conn)
+
+
+def _lokalen_kopf_utf8_kaputt(zip_bytes: bytes, name: str) -> bytes:
+    """Im LOKALEN Kopf von `name` das UTF-8-Flag setzen und ein Byte des Namens ungültig machen."""
+    info = zipfile.ZipFile(io.BytesIO(zip_bytes)).getinfo(name)
+    roh = bytearray(zip_bytes)
+    o = info.header_offset
+    assert roh[o:o + 4] == b"PK\x03\x04"
+    flags = int.from_bytes(roh[o + 6:o + 8], "little") | 0x800
+    roh[o + 6:o + 8] = flags.to_bytes(2, "little")
+    roh[o + 30 + len("images/")] = 0xFF  # erstes Zeichen nach „images/"
+    return bytes(roh)
+
+
+def test_lokaler_utf8_kopf_ungueltig_gibt_400(client, stand):
+    name = "images/u136.jpg"
+    zip_bytes = _lokalen_kopf_utf8_kaputt(_umbauen(stand["zip_a"], extra=[(name, b"\xff\xd8x")]), name)
+    r = _restore(client, zip_bytes)
+    assert r.status_code == 400, r.text
+    _stand_b_unveraendert(client, stand["karte_b"])
+
+
+def test_gesamtpfad_ueber_path_max_gibt_400(client, stand):
+    # Jeder Teil unter NAME_MAX, der ganze Pfad über PATH_MAX (vorher ENAMETOOLONG → 500).
+    tief = "/".join(["d" * 200] * 21)  # 21 × 201 Bytes ≈ 4,2 KB
+    r = _restore(client, _umbauen(stand["zip_a"], extra=[(f"images/{tief}/x.jpg", b"x")]))
+    assert r.status_code == 400, r.text
+    _stand_b_unveraendert(client, stand["karte_b"])
+
+
+def test_rest_im_backup_wird_umbenannt_und_blockiert_nicht(client, stand):
+    import shutil
+
+    rest = ".restore-alt-" + "b" * 32
+    zip_bytes = _umbauen(stand["zip_a"], extra=[(f"images/{rest}/gerettet.jpg", INHALT_A)])
+    try:
+        r = _restore(client, zip_bytes)
+        assert r.status_code == 200, r.text
+        assert (_bilder() / rest[1:] / "gerettet.jpg").read_bytes() == INHALT_A, "Bild aus dem Rest verloren"
+        assert not (_bilder() / rest).exists(), "Rest wurde unverändert eingespielt"
+        r = _restore(client, stand["zip_a"])
+        assert r.status_code == 200, f"nächstes Restore blockiert: {r.text}"
+    finally:
+        shutil.rmtree(_bilder() / rest[1:], ignore_errors=True)
+        shutil.rmtree(_bilder() / rest, ignore_errors=True)
+
+
+def test_scheiternde_light_migrations_nach_restore_ehrliche_500(client, stand, monkeypatch):
+    # #136 NA1: kein stilles 200 (die Oberfläche zeigt dann nur „erfolgreich"),
+    # sondern 500 mit klarer Meldung — die Daten SIND eingespielt.
+    import app.main as main_mod
+
+    def scheitert():
+        raise RuntimeError("simuliert: Migration")
+
+    monkeypatch.setattr(main_mod, "_run_light_migrations", scheitert)
+    r = _restore(client, stand["zip_a"])
+    assert r.status_code == 500, r.text
+    assert "eingespielt" in r.json()["detail"] and "neu starten" in r.json()["detail"]
+    assert client.get(f"/api/v1/cards/{stand['karte_b']}").status_code == 404, "Restore wurde nicht eingespielt"
+
+
+def test_doppeltes_ziel_im_zip_gibt_400(client, stand):
+    # #136 NA1: ein umbenannter Rest neben einem gleichnamigen echten Ordner —
+    # vorher überschrieb der spätere Eintrag den früheren still (gemessen).
+    hexa = "c" * 32
+    zip_bytes = _umbauen(stand["zip_a"], extra=[(f"images/.restore-alt-{hexa}/a.jpg", b"REST"),
+                                                (f"images/restore-alt-{hexa}/a.jpg", b"ECHT")])
+    r = _restore(client, zip_bytes)
+    assert r.status_code == 400, r.text
+    _stand_b_unveraendert(client, stand["karte_b"])
+
+
+def _pfad_mit_laenge(gesamt_bytes: int) -> str:
+    """Relativer Bildpfad, der zusammen mit dem Zwischenordner genau `gesamt_bytes` lang ist."""
+    import os
+
+    praefix = len(os.fsencode(_bilder() / (".restore-neu-" + "0" * 32))) + 1  # +1 für den Trenner
+    rest = gesamt_bytes - praefix
+    teile = []
+    while rest > 255:
+        teile.append("p" * 200)
+        rest -= 201
+    teile.append("q" * rest)
+    return "/".join(teile)
+
+
+def test_path_max_grenze_genau(client, stand):
+    # Mutationsprobe #136: `>=` → `>` blieb grün. 4095 Bytes (PATH_MAX minus
+    # Nullbyte) gehen, 4096 nicht.
+    import shutil
+
+    lang_ok = _pfad_mit_laenge(4095)
+    r = _restore(client, _umbauen(stand["zip_a"], extra=[(f"images/{lang_ok}", b"x")]))
+    try:
+        assert r.status_code == 200, r.text
+    finally:
+        shutil.rmtree(_bilder() / lang_ok.split("/")[0], ignore_errors=True)
+    lang_zu = _pfad_mit_laenge(4096)
+    r = _restore(client, _umbauen(stand["zip_a"], extra=[(f"images/{lang_zu}", b"x")]))
+    assert r.status_code == 400, r.text
+
+
+@pytest.mark.parametrize("feld, wert", [("wert_eur", 1e20), ("kartenname", {"ist": "ein Objekt"})],
+                         ids=["DataError-Wertebereich", "ProgrammingError-kein-Text"])
+def test_backup_wert_passt_nicht_zur_spalte_gibt_400(client, stand, feld, wert):
+    # Mutationsprobe #129 NA2: der Fang auf (IntegrityError,) verkürzt blieb grün —
+    # DataError und ProgrammingError aus dem Backup brauchen je einen Fall.
+    payload = _payload(stand["zip_a"])
+    payload["tables"]["pokemon_cards"][0][feld] = wert
+    r = _restore(client, _umbauen(stand["zip_a"], ersetze_data_json=json.dumps(payload).encode("utf-8")))
+    assert r.status_code == 400, r.text
+    _stand_b_unveraendert(client, stand["karte_b"])
+
+
+def test_aufraeumen_nach_dem_commit_scheitert_restore_bleibt_200(client, stand, monkeypatch, caplog):
+    # Mutationsprobe #129 NA2: ohne den Fang in _Tausch.abschliessen gäbe ein
+    # gelungener Restore 500. Der Alt-Ordner bleibt liegen (→ 409 bis zur Prüfung).
+    import shutil
+
+    import app.api.v1.data as data_api
+
+    echt = data_api.shutil.rmtree
+
+    def scheitert_am_alt_ordner(pfad, *a, **k):
+        if Path(pfad).name.startswith(".restore-alt-"):
+            raise OSError("simuliert: rmtree")
+        return echt(pfad, *a, **k)
+
+    monkeypatch.setattr(data_api.shutil, "rmtree", scheitert_am_alt_ordner)
+    with caplog.at_level("ERROR"):
+        r = _restore(client, stand["zip_a"])
+    monkeypatch.setattr(data_api.shutil, "rmtree", echt)
+    try:
+        assert r.status_code == 200, r.text
+        assert "Alt-Ordner" in caplog.text
+        assert any(n.startswith(".restore-alt-") for n in _zwischenordner())
+    finally:
+        for n in _zwischenordner():
+            shutil.rmtree(_bilder() / n, ignore_errors=True)
