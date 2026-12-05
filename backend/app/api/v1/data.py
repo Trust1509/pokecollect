@@ -561,9 +561,23 @@ def _ist_backup_fehler(exc: BaseException) -> bool:
     return isinstance(exc, (StatementError, ValueError))
 
 
-def _ist_sperr_zeitlimit(exc: BaseException) -> bool:
-    """#143: lock_timeout abgelaufen (SQLSTATE 55P03, lock_not_available)."""
-    return isinstance(exc, OperationalError) and getattr(getattr(exc, "orig", None), "pgcode", None) == "55P03"
+# #143: SQLSTATEs, bei denen die Datenbank BELEGT war und Postgres die
+# Restore-Transaktion vor dem Commit zurückgerollt hat — nichts ist geändert,
+# ein zweiter Versuch kann gelingen. 55P03 = lock_timeout abgelaufen
+# (lock_not_available), 40P01 = Deadlock mit einer fremden Sitzung,
+# 57014 = von außen abgebrochen (statement_timeout, pg_cancel_backend).
+# NICHT hier: ein Verbindungsabbruch (08xxx) — da ist offen, ob der Commit
+# ankam; er bleibt 500 (Docstring von `_tabellen_einspielen`).
+_DATENBANK_BELEGT = {"55P03": "fremde Sperre länger als " + _RESTORE_SPERR_ZEITLIMIT,
+                     "40P01": "Deadlock mit einer anderen Sitzung",
+                     "57014": "Anweisung von außen abgebrochen"}
+
+
+def _belegt_grund(exc: BaseException) -> str | None:
+    """#143: Grund, wenn die Datenbank belegt war (`_DATENBANK_BELEGT`), sonst None."""
+    if not isinstance(exc, OperationalError):
+        return None
+    return _DATENBANK_BELEGT.get(getattr(getattr(exc, "orig", None), "pgcode", None))
 
 
 def _tabellen_einspielen(payload: dict, vor_commit=None) -> dict[str, int]:
@@ -585,10 +599,11 @@ def _tabellen_einspielen(payload: dict, vor_commit=None) -> dict[str, int]:
     try:
         return _restore_tables(payload, vor_commit=vor_commit)
     except (StatementError, ValueError) as exc:
-        if _ist_sperr_zeitlimit(exc):
+        grund = _belegt_grund(exc)
+        if grund:
             # #143: weder am Backup (400) noch ein Defekt (500) — die Datenbank war
             # belegt. Die Transaktion ist zurückgerollt, der Bildtausch nie begonnen.
-            logger.warning("Restore: fremde Sperre länger als %s — abgebrochen.", _RESTORE_SPERR_ZEITLIMIT)
+            logger.warning("Restore: %s — abgebrochen.", grund)
             raise HTTPException(
                 status_code=503,
                 detail="Die Datenbank ist gerade durch eine andere Aktion belegt. "
@@ -630,11 +645,20 @@ async def restore(file: UploadFile = File(...), confirm: str = Form("")):
     #   der gerade keine Verbindung hält.
     # Sicher gegen Läufe auf der Ereignisschleife, weil dieser Endpunkt danach
     # kein `await` mehr enthält: Bis er antwortet, startet dort nichts Neues.
-    # Grenze: Eine synchrone Anfrage im Thread-Pool, die erst NACH dieser
-    # Prüfung beginnt, läuft gleichzeitig mit dem Restore wie jede gleichzeitige
-    # Anfrage — das deckt diese Prüfung nicht ab.
+    # Grenzen, die diese Prüfung NICHT abdeckt:
+    # - Arbeit im Thread-Pool (synchrone Endpunkte und Abhängigkeiten): Wer seine
+    #   erste Abfrage erst NACH dieser Prüfung stellt — auch wenn die Anfrage
+    #   schon vorher begann und ihre Session schon angelegt hat, denn eine Session
+    #   leiht erst bei der ersten Abfrage —, läuft gleichzeitig mit dem Restore.
+    # - Arbeit außerhalb von `run_with_session`, die zwischen zwei Transaktionen
+    #   gerade keine Verbindung hält (heute hält jede solche Funktion eine
+    #   Transaktion über ihre Wartezeiten; erzwungen ist das nicht).
     # Der Restore selbst hält hier noch keine Verbindung (keine `get_db`-Abhängigkeit).
     if hintergrundlaeufe_aktiv() or verbindungen_ausgeliehen():
+        logger.warning(
+            "Restore abgelehnt (409): andere Datenbank-Arbeit läuft (Hintergrundläufe=%s, "
+            "ausgeliehene Verbindungen=%s).", hintergrundlaeufe_aktiv(), verbindungen_ausgeliehen(),
+        )
         raise HTTPException(
             status_code=409,
             detail="Gerade läuft eine andere Aktion auf der Datenbank (etwa Preis-Abgleich, Katalog-Sync "

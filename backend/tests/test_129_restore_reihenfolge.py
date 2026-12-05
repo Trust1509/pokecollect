@@ -906,7 +906,10 @@ def test_fremde_zeilensperre_gibt_503_statt_zu_haengen(client, stand):
     assert "nichts geändert" in r.json()["detail"], r.text
     # #143 NA1 (Blind- und Gegenprüfer: „12s" überlebte „< 15"): Das Zeitlimit von 5 s
     # muss wirklich abgewartet und darf nicht wesentlich überschritten werden.
-    assert 4 <= ergebnis["dauer"] < 7, f"{ergebnis['dauer']:.1f} s"  # NA2: „7s" überlebte „< 8"
+    # Untergrenze 4,9 s: Vor 5 s kann Postgres das Zeitlimit nicht melden — ein „4s"
+    # wird rot (Gegenprüfer der Klassenlösung). Die Obergrenze bleibt mit Spielraum
+    # für einen belasteten Rechner; ein „6s" überlebt sie (bewusst, Wanduhr).
+    assert 4.9 <= ergebnis["dauer"] < 7, f"{ergebnis['dauer']:.1f} s"  # NA2: „7s" überlebte „< 8"
     _stand_b_unveraendert(client, stand["karte_b"])
 
 
@@ -1008,6 +1011,29 @@ def test_run_with_session_zaehlt_laufende_hintergrundlaeufe():
     with pytest.raises(RuntimeError):
         asyncio.run(database.run_with_session(kaputt))
     assert gesehen == [vorher + 1, vorher + 1]
+    assert database.hintergrundlaeufe_aktiv() == vorher
+
+
+def test_run_with_session_zaehler_sinkt_auch_wenn_close_wirft(monkeypatch):
+    # #143 NA1 der Klassenlösung (Blindprüfer, gemessen: Zähler blieb 1): Wirft
+    # `db.close()`, muss der Zähler trotzdem sinken — sonst lehnte jeder weitere
+    # Restore mit 409 ab, bis die App neu startet.
+    import asyncio
+
+    import app.database as database
+
+    class _KaputteSitzung:
+        def close(self):
+            raise RuntimeError("close simuliert")
+
+    monkeypatch.setattr(database, "SessionLocal", _KaputteSitzung)
+
+    async def lauf(db):
+        return "ok"
+
+    vorher = database.hintergrundlaeufe_aktiv()
+    with pytest.raises(RuntimeError, match="close simuliert"):
+        asyncio.run(database.run_with_session(lauf))
     assert database.hintergrundlaeufe_aktiv() == vorher
 
 
@@ -1122,22 +1148,25 @@ def test_offene_datenbank_arbeit_der_app_lehnt_restore_ab(client, stand, monkeyp
     from app.database import verbindungen_ausgeliehen
 
     (angekommen, weiter), coro, karte = einstieg(client, monkeypatch)
-    faden, fehler = _lauf_im_faden(coro)
     try:
-        assert angekommen.wait(10), "Lauf erreichte seinen Haltepunkt nicht"
-        t0 = time.monotonic()
-        r = _restore(client, stand["zip_a"])
-        dauer = time.monotonic() - t0
+        faden, fehler = _lauf_im_faden(coro)
+        try:
+            assert angekommen.wait(10), "Lauf erreichte seinen Haltepunkt nicht"
+            t0 = time.monotonic()
+            r = _restore(client, stand["zip_a"])
+            dauer = time.monotonic() - t0
+        finally:
+            weiter.set()
+            faden.join(30)
+        assert not faden.is_alive(), "Lauf endete nicht"
+        assert fehler == [], fehler
+        assert r.status_code == 409, r.text
+        assert "nichts geändert" in r.json()["detail"], r.text
+        assert dauer < 3, f"{dauer:.1f} s — wartete der Restore, statt abzulehnen?"
     finally:
-        weiter.set()
-        faden.join(30)
-    assert not faden.is_alive(), "Lauf endete nicht"
-    assert fehler == [], fehler
-    assert r.status_code == 409, r.text
-    assert "nichts geändert" in r.json()["detail"], r.text
-    assert dauer < 3, f"{dauer:.1f} s — wartete der Restore, statt abzulehnen?"
-    if karte is not None:
-        client.delete(f"/api/v1/cards/{karte}")
+        # Aufräumen auch, wenn eine Prüfung oben scheitert (Fremdprüfer, NIT).
+        if karte is not None:
+            client.delete(f"/api/v1/cards/{karte}")
     _stand_b_unveraendert(client, stand["karte_b"])
     assert verbindungen_ausgeliehen() == 0, "Verbindung blieb ausgeliehen — jeder weitere Restore wäre gesperrt"
 
@@ -1151,3 +1180,45 @@ def test_ohne_offene_arbeit_ist_nichts_ausgeliehen_und_restore_geht(client, stan
     assert verbindungen_ausgeliehen() == 0
     assert _restore(client, stand["zip_a"]).status_code == 200
     assert verbindungen_ausgeliehen() == 0
+
+
+class _PgFehler(Exception):
+    """Stellvertreter für den Treiberfehler: trägt nur den SQLSTATE."""
+
+    def __init__(self, pgcode):
+        super().__init__(f"simuliert {pgcode}")
+        self.pgcode = pgcode
+
+
+@pytest.mark.parametrize("pgcode", ["40P01", "57014"], ids=["deadlock", "von_aussen_abgebrochen"])
+def test_belegte_datenbank_gibt_503_auch_bei_deadlock_und_abbruch(client, stand, monkeypatch, pgcode):
+    # #143 NA1 der Klassenlösung (Fremdprüfer): Deadlock und ein Abbruch von außen
+    # rollen die Restore-Transaktion vor dem Commit zurück wie das Sperr-Zeitlimit —
+    # nichts ist geändert, ein zweiter Versuch kann gelingen. Vorher: 500.
+    from sqlalchemy.exc import OperationalError
+
+    import app.api.v1.data as data
+
+    def belegt(payload, vor_commit=None):
+        raise OperationalError("DELETE FROM pokemon_cards", {}, _PgFehler(pgcode))
+
+    monkeypatch.setattr(data, "_restore_tables", belegt)
+    r = _restore(client, stand["zip_a"])
+    assert r.status_code == 503, r.text
+    assert "nichts geändert" in r.json()["detail"], r.text
+    _stand_b_unveraendert(client, stand["karte_b"])
+
+
+def test_verbindungsabbruch_bleibt_ein_fehler_des_servers(client, stand, monkeypatch):
+    # Gegenstück: Bei einem Verbindungsabbruch (08006) ist offen, ob der Commit
+    # ankam — er darf NICHT als „nichts geändert“ (503) erscheinen.
+    from sqlalchemy.exc import OperationalError
+
+    import app.api.v1.data as data
+
+    def abbruch(payload, vor_commit=None):
+        raise OperationalError("COMMIT", {}, _PgFehler("08006"))
+
+    monkeypatch.setattr(data, "_restore_tables", abbruch)
+    with pytest.raises(OperationalError):
+        _restore(client, stand["zip_a"])

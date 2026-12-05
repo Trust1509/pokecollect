@@ -35,14 +35,20 @@ def verbindungen_ausgeliehen() -> int:
     Wie viele Verbindungen dieses Prozesses gerade aus dem Pool ausgeliehen sind
     (#143, Klassenlösung nach dem NA2-Befund).
 
-    Die EINE Stelle, durch die jede Datenbank-Arbeit der App geht: jede Session
-    (`SessionLocal`, `get_db`, `run_with_session`, eigene Sessions der
-    Hintergrundläufe wie `_trigger_image_fetch`, `backfill_images_task`,
-    `cache_one_on_demand`) und jedes `engine.connect()`/`engine.begin()` leiht
-    sich eine Verbindung aus `engine.pool` und hält sie, solange ihre Transaktion
-    offen ist — auch über `await`s hinweg. Ein Test hält fest, dass `app/` keine
-    zweite Engine und keine Session an `engine` vorbei baut
-    (`test_143_eine_verbindungsquelle.py`).
+    Die eine Stelle, durch die jede Datenbank-Arbeit der App geht, SOLANGE SIE
+    EINE VERBINDUNG HÄLT: jede Session (`SessionLocal`, `get_db`,
+    `run_with_session`, eigene Sessions der Hintergrundläufe wie
+    `_trigger_image_fetch`, `backfill_images_task`, `cache_one_on_demand`) und
+    jedes `engine.connect()`/`engine.begin()` leiht sich eine Verbindung aus
+    `engine.pool` und hält sie, solange ihre Transaktion offen ist — auch über
+    `await`s hinweg. Ein statischer Test hält fest, dass `app/` keine zweite
+    Engine und keine Session an `engine` vorbei baut
+    (`test_143_eine_verbindungsquelle.py`, Grenzen im Kopf dort).
+    NICHT erfasst: Arbeit, die gerade KEINE Verbindung hält — eine Session vor
+    ihrer ersten Abfrage, ein Lauf zwischen zwei Transaktionen. Für Läufe über
+    `run_with_session` deckt das der Zähler `hintergrundlaeufe_aktiv`; ein
+    eigener Lauf, der committet und danach weiter wartet und schreibt, wäre
+    eine neue Lücke derselben Klasse, die kein Test findet.
     """
     return engine.pool.checkedout()
 
@@ -61,5 +67,9 @@ async def run_with_session(fn, *args, **kwargs):
     try:
         return await fn(db, *args, **kwargs)
     finally:
-        db.close()
-        _laufende_hintergrundlaeufe -= 1
+        # Der Zähler sinkt auch, wenn close() wirft — sonst lehnte jeder
+        # weitere Restore mit 409 ab, bis die App neu startet (#143).
+        try:
+            db.close()
+        finally:
+            _laufende_hintergrundlaeufe -= 1
