@@ -38,7 +38,7 @@ from sqlalchemy.exc import (
 from starlette.background import BackgroundTask
 
 from app.config import settings
-from app.database import Base, engine, hintergrundlaeufe_aktiv
+from app.database import Base, engine, hintergrundlaeufe_aktiv, verbindungen_ausgeliehen
 from app.models.card import PokemonCard
 from app.services import bild_spiegel
 from app.services.card_images import MEDIA_PATH_COLUMNS, safe_media_path
@@ -616,18 +616,30 @@ async def restore(file: UploadFile = File(...), confirm: str = Form("")):
             detail='Restore nicht bestätigt — confirm="JA_WIRKLICH" ist Pflicht (ersetzt ALLE Daten).',
         )
 
-    # #143 NA2 (Blindprüfer): Ein laufender Hintergrundlauf (Preis-Abgleich,
-    # Katalog-Sync) hält geladene Zeilen über seine `await`s und schreibt sie am
-    # Ende per id zurück — nach einem Restore in FREMDE, eingespielte Zeilen
-    # (falsche Preise). Und seine offene Transaktion blockiert die Light-
-    # Migrations. Deshalb vorher ablehnen. Sicher, weil dieser Endpunkt danach
-    # kein `await` mehr enthält: Bis er antwortet, startet auf derselben
-    # Ereignisschleife kein neuer Lauf.
-    if hintergrundlaeufe_aktiv():
+    # #143: Läuft gerade irgendeine andere Datenbank-Arbeit dieses Prozesses,
+    # wird abgelehnt. Ein Hintergrundlauf (Preis-Abgleich, Katalog-Sync,
+    # Bild-Nachladen nach dem Anlegen einer Karte, Katalog-Bild on demand) hält
+    # geladene Zeilen über seine `await`s und schreibt sie am Ende per id zurück:
+    # nach einem Restore in FREMDE, eingespielte Zeilen (NA2: falsche Preise;
+    # Blindprüfer nach NA2: falsche Bild-URL). Und seine offene Transaktion
+    # blockiert die Light-Migrations.
+    # Zwei Zeichen, beide nötig:
+    # - ausgeliehene Pool-Verbindungen: jede offene Transaktion, egal über
+    #   welchen Einstieg (die Klasse, nicht die Fundstelle);
+    # - der Zähler in `run_with_session`: ein Lauf zwischen zwei Transaktionen,
+    #   der gerade keine Verbindung hält.
+    # Sicher gegen Läufe auf der Ereignisschleife, weil dieser Endpunkt danach
+    # kein `await` mehr enthält: Bis er antwortet, startet dort nichts Neues.
+    # Grenze: Eine synchrone Anfrage im Thread-Pool, die erst NACH dieser
+    # Prüfung beginnt, läuft gleichzeitig mit dem Restore wie jede gleichzeitige
+    # Anfrage — das deckt diese Prüfung nicht ab.
+    # Der Restore selbst hält hier noch keine Verbindung (keine `get_db`-Abhängigkeit).
+    if hintergrundlaeufe_aktiv() or verbindungen_ausgeliehen():
         raise HTTPException(
             status_code=409,
-            detail="Gerade läuft ein Hintergrundlauf (etwa Preis-Abgleich oder Katalog-Sync). Restore "
-                   "abgelehnt, es wurde nichts geändert — bitte warten, bis er fertig ist.",
+            detail="Gerade läuft eine andere Aktion auf der Datenbank (etwa Preis-Abgleich, Katalog-Sync "
+                   "oder das Nachladen eines Kartenbilds). Restore abgelehnt, es wurde nichts geändert — "
+                   "bitte kurz warten und erneut versuchen.",
         )
 
     # Größenlimit 500 MB (Starlette hat den Upload bereits gespoolt).

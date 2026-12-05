@@ -30,6 +30,23 @@ def hintergrundlaeufe_aktiv() -> int:
     return _laufende_hintergrundlaeufe
 
 
+def verbindungen_ausgeliehen() -> int:
+    """
+    Wie viele Verbindungen dieses Prozesses gerade aus dem Pool ausgeliehen sind
+    (#143, Klassenlösung nach dem NA2-Befund).
+
+    Die EINE Stelle, durch die jede Datenbank-Arbeit der App geht: jede Session
+    (`SessionLocal`, `get_db`, `run_with_session`, eigene Sessions der
+    Hintergrundläufe wie `_trigger_image_fetch`, `backfill_images_task`,
+    `cache_one_on_demand`) und jedes `engine.connect()`/`engine.begin()` leiht
+    sich eine Verbindung aus `engine.pool` und hält sie, solange ihre Transaktion
+    offen ist — auch über `await`s hinweg. Ein Test hält fest, dass `app/` keine
+    zweite Engine und keine Session an `engine` vorbei baut
+    (`test_143_eine_verbindungsquelle.py`).
+    """
+    return engine.pool.checkedout()
+
+
 async def run_with_session(fn, *args, **kwargs):
     """
     Führt eine async Service-Funktion mit eigener, frischer Session aus —

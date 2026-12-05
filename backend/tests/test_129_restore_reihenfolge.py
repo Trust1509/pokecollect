@@ -74,6 +74,20 @@ def stand(client):
         (_bilder() / name).unlink(missing_ok=True)
 
 
+def _fremde_verbindung():
+    """
+    Verbindung eines FREMDEN Prozesses (psql, ein zweiter Worker): eigene Engine,
+    nicht der Pool der App. Eine offene Verbindung aus dem App-Pool lehnt der
+    Restore seit #143 (Klassenlösung) sofort mit 409 ab — die Sperr-Proben
+    brauchen deshalb eine Sitzung, die die App nicht sieht.
+    """
+    from sqlalchemy import create_engine
+    from sqlalchemy.pool import NullPool
+
+    fremd = create_engine(settings.database_url, poolclass=NullPool)
+    return fremd, fremd.connect()
+
+
 def _stand_b_unveraendert(client, karte_b: int):
     r = client.get(f"/api/v1/cards/{karte_b}")
     assert r.status_code == 200, "Datenbank wurde trotz Ablehnung ersetzt (Karte aus Stand B fehlt)"
@@ -730,13 +744,12 @@ def test_kaputtes_backup_bei_fremder_einfuegung_bleibt_400(client, stand):
 
     from sqlalchemy import text
 
-    from app.database import engine
 
     payload = _payload(stand["zip_a"])
     zeilen = payload["tables"]["pokemon_cards"]
     zeilen.append(dict(zeilen[0]))  # doppelte id → IntegrityError VOR setval
     kaputt = _umbauen(stand["zip_a"], ersetze_data_json=json.dumps(payload).encode())
-    halter = engine.connect()
+    fremd, halter = _fremde_verbindung()
     trans = halter.begin()
     try:
         halter.execute(text("INSERT INTO pokemon_cards (kartenname, besessen, wunschliste, im_pokedex) "
@@ -747,6 +760,7 @@ def test_kaputtes_backup_bei_fremder_einfuegung_bleibt_400(client, stand):
     finally:
         trans.rollback()
         halter.close()
+        fremd.dispose()
     assert r.status_code == 400, r.text
     assert dauer < 3, f"wartete {dauer:.1f} s auf die fremde Sitzung?"
     _stand_b_unveraendert(client, stand["karte_b"])
@@ -861,10 +875,9 @@ def test_fremde_zeilensperre_gibt_503_statt_zu_haengen(client, stand):
 
     from sqlalchemy import text
 
-    from app.database import engine
 
     ergebnis = {}
-    halter = engine.connect()
+    fremd, halter = _fremde_verbindung()
     trans = halter.begin()
     faden = None
     try:
@@ -884,6 +897,7 @@ def test_fremde_zeilensperre_gibt_503_statt_zu_haengen(client, stand):
     finally:
         trans.rollback()
         halter.close()
+        fremd.dispose()
         if faden is not None:  # #143 NA2: sonst verdeckt ein NameError die Ursache
             faden.join(60)
     assert not hing, "Restore hing länger als 20 s an der fremden Sperre"
@@ -925,10 +939,9 @@ def test_lesende_fremdsitzung_laesst_light_migrations_nicht_haengen(client, stan
 
     from sqlalchemy import text
 
-    from app.database import engine
 
     ergebnis = {}
-    halter = engine.connect()
+    fremd, halter = _fremde_verbindung()
     trans = halter.begin()
     faden = None
     try:
@@ -946,6 +959,7 @@ def test_lesende_fremdsitzung_laesst_light_migrations_nicht_haengen(client, stan
     finally:
         trans.rollback()
         halter.close()
+        fremd.dispose()
         if faden is not None:
             faden.join(60)
     assert not hing, "Restore hing länger als 20 s in den Light-Migrations"
@@ -995,3 +1009,145 @@ def test_run_with_session_zaehlt_laufende_hintergrundlaeufe():
         asyncio.run(database.run_with_session(kaputt))
     assert gesehen == [vorher + 1, vorher + 1]
     assert database.hintergrundlaeufe_aktiv() == vorher
+
+
+# ── #143 Klassenlösung: jede offene Datenbank-Arbeit der App sperrt den Restore ──
+#
+# Blindprüfer nach NA2 (gemessen): Der Zähler in `run_with_session` sah nur
+# Preis-Abgleich und Katalog-Sync. `_trigger_image_fetch` (Bild nach dem Anlegen
+# einer Karte), `backfill_images_task`, `cache_one_on_demand` öffnen ihre Session
+# selbst — ein Restore mitten in deren `await` endete mit 500 aus den
+# Light-Migrations, danach schrieb der Lauf eine Bild-URL in eine FREMDE Karte.
+# Jetzt zählt der Pool: Wer eine Transaktion offen hat, hält eine Verbindung.
+# Fenster erzwungen: Der Lauf steht nachweislich in seinem `await`, bevor der
+# Restore beginnt; er läuft in eigenem Faden auf eigener Ereignisschleife, mit
+# derselben Engine wie die App.
+
+import app.services.card_creation as _card_creation_modul
+
+# Beim Sammeln gegriffen — der autouse-Netzschutz in conftest ersetzt die
+# Funktion erst zur Testlaufzeit durch einen No-op.
+_ECHTES_BILD_NACHLADEN = _card_creation_modul._trigger_image_fetch
+
+
+def _haltepunkt(monkeypatch, modul, *namen):
+    """Ersetzt die genannten Netz-Abrufe durch einen Halt, bis `weiter` gesetzt ist."""
+    import asyncio
+    import threading
+
+    angekommen, weiter = threading.Event(), threading.Event()
+
+    async def halten(*args, **kwargs):
+        angekommen.set()
+        while not weiter.is_set():
+            await asyncio.sleep(0.01)
+        return None
+
+    for name in namen:
+        monkeypatch.setattr(modul, name, halten)
+    return angekommen, weiter
+
+
+def _lauf_im_faden(coro):
+    import asyncio
+    import threading
+
+    fehler = []
+
+    def ziel():
+        try:
+            asyncio.run(coro)
+        except BaseException as exc:  # im Test sichtbar machen, nicht im Faden verlieren
+            fehler.append(exc)
+
+    faden = threading.Thread(target=ziel)
+    faden.start()
+    return faden, fehler
+
+
+def _karte_besessen(client, name: str) -> int:
+    r = client.post("/api/v1/cards", json={"kartenname": name, "besessen": True})
+    assert r.status_code == 201, r.text
+    return r.json()["id"]
+
+
+def _einstieg_bild_nach_anlegen(client, monkeypatch):
+    karte = _karte_besessen(client, "Bild-Nachladen-143")
+    halt = _haltepunkt(monkeypatch, _card_creation_modul, "fetch_tcgdex_card", "fetch_tcgdex_card_by_name")
+    return halt, _ECHTES_BILD_NACHLADEN(karte), karte
+
+
+def _einstieg_bilder_backfill(client, monkeypatch):
+    import app.services.card_images as card_images
+
+    karte = _karte_besessen(client, "Backfill-143")
+    monkeypatch.setattr(card_images, "resolve_set_id", lambda db, edition: "set-143")
+    halt = _haltepunkt(monkeypatch, card_images, "fetch_tcgdex_card")
+    return halt, card_images.backfill_images_task(), karte
+
+
+def _einstieg_eigene_session(client, monkeypatch):
+    # Stellvertreter für jeden künftigen Einstieg mit eigener Session (wie
+    # `cache_one_on_demand`): liest, wartet, hält die Transaktion offen.
+    import asyncio
+    import threading
+
+    from sqlalchemy import text
+
+    from app.database import SessionLocal
+
+    angekommen, weiter = threading.Event(), threading.Event()
+
+    async def lauf():
+        db = SessionLocal()
+        try:
+            db.execute(text("SELECT count(*) FROM pokemon_cards")).scalar()
+            angekommen.set()
+            while not weiter.is_set():
+                await asyncio.sleep(0.01)
+        finally:
+            db.close()
+
+    return (angekommen, weiter), lauf(), None
+
+
+@pytest.mark.parametrize("einstieg", [
+    _einstieg_bild_nach_anlegen,
+    _einstieg_bilder_backfill,
+    _einstieg_eigene_session,
+], ids=["bild_nach_anlegen", "bilder_backfill", "eigene_session"])
+def test_offene_datenbank_arbeit_der_app_lehnt_restore_ab(client, stand, monkeypatch, einstieg):
+    import time
+
+    from app.database import verbindungen_ausgeliehen
+
+    (angekommen, weiter), coro, karte = einstieg(client, monkeypatch)
+    faden, fehler = _lauf_im_faden(coro)
+    try:
+        assert angekommen.wait(10), "Lauf erreichte seinen Haltepunkt nicht"
+        t0 = time.monotonic()
+        r = _restore(client, stand["zip_a"])
+        dauer = time.monotonic() - t0
+    finally:
+        weiter.set()
+        faden.join(30)
+    assert not faden.is_alive(), "Lauf endete nicht"
+    assert fehler == [], fehler
+    assert r.status_code == 409, r.text
+    assert "nichts geändert" in r.json()["detail"], r.text
+    assert dauer < 3, f"{dauer:.1f} s — wartete der Restore, statt abzulehnen?"
+    if karte is not None:
+        client.delete(f"/api/v1/cards/{karte}")
+    _stand_b_unveraendert(client, stand["karte_b"])
+    assert verbindungen_ausgeliehen() == 0, "Verbindung blieb ausgeliehen — jeder weitere Restore wäre gesperrt"
+
+
+def test_ohne_offene_arbeit_ist_nichts_ausgeliehen_und_restore_geht(client, stand):
+    # Gegenstück: Die Sperre darf nicht dauerhaft greifen. Nach normalen Anfragen
+    # ist jede Verbindung zurück im Pool, und der Restore läuft durch.
+    from app.database import verbindungen_ausgeliehen
+
+    assert client.get(f"/api/v1/cards/{stand['karte_b']}").status_code == 200
+    assert verbindungen_ausgeliehen() == 0
+    assert _restore(client, stand["zip_a"]).status_code == 200
+    assert verbindungen_ausgeliehen() == 0
