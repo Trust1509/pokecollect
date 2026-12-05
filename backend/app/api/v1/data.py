@@ -69,9 +69,6 @@ _ZIP_LESEFEHLER = (
     zipfile.BadZipFile, zlib.error, lzma.LZMAError, OSError, EOFError, RuntimeError, NotImplementedError,
     UnicodeDecodeError,
 )
-# Höchstens so lange wartet das Zurücksetzen der Sequenzen auf eine Tabellensperre
-# (#136 NA2) — der Restore läuft synchron; länger stünde die ganze App.
-_SPERR_ZEITLIMIT = "5s"
 # Längster Name eines Pfadteils auf ext4/ZFS/btrfs (NAME_MAX), in Bytes.
 _NAME_MAX_BYTES = 255
 # Längster ganzer Pfad unter Linux (PATH_MAX, einschließlich Nullbyte), in Bytes (#136).
@@ -280,22 +277,34 @@ def _restore_tables(payload: dict, vor_commit=None) -> dict[str, int]:
 
 def _sequenzen_nachziehen(conn) -> None:
     """
-    PostgreSQL-Sequenzen auf MAX(id) nachziehen — sonst kollidiert der nächste
-    INSERT nach dem Restore mit bestehenden IDs.
+    PostgreSQL-Sequenzen über MAX(id) des eingespielten Bestands heben — sonst
+    kollidiert der nächste INSERT nach dem Restore mit einer eingespielten id.
 
-    ACHTUNG (#129, im eigenen Test gemessen): `setval` ist NICHT transaktional.
-    Rollt die Restore-Transaktion NACH diesem Schritt zurück (Bildtausch oder
-    Commit scheitert) — oder scheitert ein späteres `setval` dieser Schleife —,
-    stünden die Sequenzen auf dem Stand des Backups, die Tabellen wieder auf
-    dem alten. Der Restore merkt sich deshalb vorher den genauen Stand
-    (`_sequenzen_merken`) und setzt ihn nach jedem Rückrollen zurück
-    (`_sequenzen_zuruecksetzen`, #136).
+    #142: Eine Sequenz wird dabei nur ANGEHOBEN, nie zurückgedreht — nächster
+    Wert ist das Größere aus MAX(id)+1 und ihrem bisherigen nächsten Wert.
+    Zurückdrehen gäbe die id einer gelöschten Karte neu aus (Blind- und
+    Gegenprüfer, gemessen), samt deren liegengebliebener Bilddatei
+    `card_{id}.*`. Eine Lücke in den ids schadet nicht.
+
+    Daraus folgt (#142 NA2, Blindprüfer): `setval` ist NICHT transaktional, aber
+    rollt die Restore-Transaktion nach diesem Schritt zurück — oder scheitert er
+    mittendrin —, steht jede Sequenz höchstens HÖHER als vorher, nie unter
+    MAX(id) des alten Bestands. Es gibt nichts zurückzusetzen. Die frühere
+    Rücksetz-Maschinerie (#136: Momentaufnahme, LOCK, Zeitlimit, 500 mit Rat)
+    ist deshalb entfallen; sie selbst gab nach einem Rückrollen ids wieder aus,
+    die eine fremde Sitzung inzwischen vergeben und gelöscht hatte (gemessen).
+    GRENZE (vorbestehend): Zieht eine fremde Sitzung genau zwischen dem Lesen
+    von `last_value` und `setval` eine id, kann diese einmal doppelt vergeben
+    werden — der nächste INSERT scheitert dann einmal; das Fenster ist eine
+    einzelne Anweisung.
     """
     for seq, tabelle, spalte in _serielle_sequenzen(conn):
         # Tabellen-/Spaltennamen stammen aus den eigenen Models (kein User-Input).
         conn.execute(text(
-            f"SELECT setval('{seq}', COALESCE((SELECT MAX({spalte}) FROM {tabelle}), 1), "
-            f"(SELECT MAX({spalte}) FROM {tabelle}) IS NOT NULL)"
+            f"SELECT setval('{seq}', GREATEST("
+            f"COALESCE((SELECT MAX({spalte}) FROM {tabelle}), 0) + 1, "
+            f"(SELECT CASE WHEN is_called THEN last_value + 1 ELSE last_value END FROM {seq})"
+            f"), false)"
         ))
 
 
@@ -314,67 +323,6 @@ def _serielle_sequenzen(conn) -> list[tuple[str, str, str]]:
         if seq:
             ergebnis.append((seq, table.name, col.name))
     return ergebnis
-
-
-def _sequenzen_merken() -> dict[str, tuple[str, str, int, bool]]:
-    """Genauer Stand jeder Sequenz VOR dem Restore: Sequenz → (Tabelle, Spalte, last_value, is_called)."""
-    stand: dict[str, tuple[str, str, int, bool]] = {}
-    with engine.connect() as conn:
-        for seq, tabelle, spalte in _serielle_sequenzen(conn):
-            letzter, gerufen = conn.execute(text(f"SELECT last_value, is_called FROM {seq}")).one()
-            stand[seq] = (tabelle, spalte, int(letzter), bool(gerufen))
-    return stand
-
-
-def _sequenzen_zuruecksetzen(stand: dict[str, tuple[str, str, int, bool]]) -> bool:
-    """
-    Nach einem zurückgerollten Restore: jede Sequenz GENAU auf ihren Stand von
-    vorher (#136) — nicht auf MAX(id), das hätte eine Sequenz, die über MAX
-    stand (gelöschte neueste Karte), zurückgedreht und IDs wiederverwendet.
-    Nie unter MAX(id): Hat in der Zwischenzeit jemand eingefügt, gewinnt MAX.
-
-    Je Sequenz eine eigene Transaktion mit `LOCK TABLE … SHARE ROW EXCLUSIVE`
-    (#136 NA1): Das wartet auf noch offene Einfügungen und hält neue fern,
-    bis setval gesetzt ist — sonst sähe MAX eine parallel eingefügte, noch
-    nicht bestätigte Zeile nicht (vom Blindprüfer gemessen). Ein Fehler an
-    EINER Sequenz hält die übrigen nicht auf. Liefert False, wenn mindestens
-    eine nicht zurückgesetzt werden konnte (Aufrufer meldet das ehrlich).
-    """
-    alle_gut = True
-    for seq, (tabelle, spalte, letzter, gerufen) in stand.items():
-        try:
-            with engine.begin() as conn:
-                # #136 NA2: nie unbegrenzt warten — restore läuft synchron auf der
-                # Ereignisschleife; ohne Zeitlimit hinge die ganze App (gemessen:
-                # /health stand, solange eine fremde Schreibsperre offen war).
-                # Ein Zeitüberschreiten zählt als gescheitert → ehrliche 500.
-                conn.execute(text(f"SET LOCAL lock_timeout = '{_SPERR_ZEITLIMIT}'"))
-                conn.execute(text(f"LOCK TABLE {tabelle} IN SHARE ROW EXCLUSIVE MODE"))
-                hoechste = conn.execute(text(f"SELECT MAX({spalte}) FROM {tabelle}")).scalar()
-                # Nächster Wert wäre letzter+1 (gerufen) bzw. letzter (nicht gerufen);
-                # er muss über MAX(id) liegen.
-                naechster = letzter + 1 if gerufen else letzter
-                if hoechste is not None and naechster <= hoechste:
-                    letzter, gerufen = int(hoechste), True
-                conn.execute(text("SELECT setval(CAST(:s AS regclass), :v, :c)"),
-                             {"s": seq, "v": letzter, "c": gerufen})
-        except Exception:  # noqa: BLE001
-            alle_gut = False
-            logger.error("Restore: Sequenz %s ließ sich nach dem Rückrollen nicht zurücksetzen", seq, exc_info=True)
-    return alle_gut
-
-
-def _meldung_zaehler_offen() -> str:
-    """
-    Ehrliche Meldung, wenn die ID-Zähler nach einem Rückrollen nicht zurückgesetzt
-    werden konnten (#136 NA2). KEIN Rat zum Neustart: Der Start zieht die Zähler
-    nicht nach (bewusst — er würde eine Sequenz über MAX(id) zurückdrehen).
-    """
-    return (
-        "Die ID-Zähler ließen sich nicht vollständig zurücksetzen — das Anlegen neuer Einträge kann "
-        "scheitern, bis sie nachgezogen sind. Ein erneutes Einspielen eines gültigen Backups zieht sie "
-        "nach; Einzelheiten stehen im Log."
-    )
 
 
 def _lese_eintrag(zf: zipfile.ZipFile, info: zipfile.ZipInfo, ziel=None) -> bytes | None:
@@ -690,13 +638,11 @@ async def restore(file: UploadFile = File(...), confirm: str = Form("")):
             token = uuid.uuid4().hex
             zwischen = images_dir / f"{_RESTORE_PRAEFIX}neu-{token}"
             tausch = _Tausch(images_dir, zwischen, images_dir / f"{_RESTORE_PRAEFIX}alt-{token}")
-            # #136: genauer Stand der Sequenzen, bevor irgendetwas sie anfasst.
-            sequenzen_vorher = _sequenzen_merken()
-            tabellen_begonnen = False
             zwischen.mkdir()
             try:
                 images = _bilder_bereitstellen(zf, eintraege, zwischen)
-                tabellen_begonnen = True
+                # Sequenzen: nach einem Rückrollen nichts zurückzusetzen — der
+                # setval-Schritt hebt nur an (#142 NA2, `_sequenzen_nachziehen`).
                 counts = _tabellen_einspielen(payload, vor_commit=tausch.tauschen)
             except BaseException as exc:
                 zurueck = tausch.zuruecknehmen()
@@ -705,15 +651,6 @@ async def restore(file: UploadFile = File(...), confirm: str = Form("")):
                     if zwischen.exists():
                         logger.error("Restore: Zwischenordner %s ließ sich nicht entfernen — "
                                      "weitere Restores verweigern, bis er weg ist.", zwischen)
-                sequenzen_gut = True
-                if tabellen_begonnen:
-                    # setval ist nicht transaktional: auch ein Fehler MITTEN in der
-                    # setval-Schleife ließe sonst verstellte Sequenzen zurück (#136).
-                    sequenzen_gut = _sequenzen_zuruecksetzen(sequenzen_vorher)
-                if zurueck and not sequenzen_gut:
-                    # #136 NA1: „Es wurde nichts geändert" wäre falsch — ID-Zähler
-                    # stehen womöglich auf dem Stand des Backups.
-                    raise HTTPException(status_code=500, detail=_meldung_zaehler_offen()) from exc
                 if not zurueck:
                     # Die ursprüngliche Antwort sagte womöglich „Es wurde nichts
                     # geändert" — das stimmt dann nicht mehr. Ehrlich melden; die
@@ -723,8 +660,6 @@ async def restore(file: UploadFile = File(...), confirm: str = Form("")):
                         "Die Daten sind im alten Stand; alte und neue Bilder liegen in .restore-Ordnern im "
                         "Bildordner — bitte von Hand prüfen."
                     )
-                    if not sequenzen_gut:  # #136 NA2: Doppelfehler — auch die Zähler nennen
-                        detail += " " + _meldung_zaehler_offen()
                     raise HTTPException(status_code=500, detail=detail) from exc
                 raise
             tausch.abschliessen()
