@@ -25,6 +25,8 @@ from __future__ import annotations
 import re
 from typing import Any
 
+from app.services.passwort import passwort_fehler
+
 # C0-Steuerzeichen ohne \t (09), \n (0A), \r (0D) + DEL.
 # #117: dazu einzelne Surrogate (U+D800..U+DFFF) — gültiges JSON, aber kein
 # kodierbarer Text; Postgres bzw. bcrypt scheiterten daran mit 500. Ein echtes
@@ -58,6 +60,25 @@ def require_utf8(v: Any) -> Any:
         # mit NUL kann es also nicht geben (#117, Nacharbeit 2).
         if chr(0) in v:
             raise ValueError("Text enthält ein NUL-Zeichen")
+    return v
+
+
+def require_passwort(v: Any) -> Any:
+    """
+    Passwort ablehnen, das passlib/bcrypt nicht verarbeiten kann (#130): mehr
+    als 4096 Bytes in UTF-8, NUL, nicht kodierbar. Ruft dieselbe Prüfung wie
+    der Hash-Helfer (`services/passwort.py`) — Schema und Hasher können nicht
+    auseinanderlaufen.
+
+    Als NACH-Validator an die Passwortfelder hängen, neben `max_length`. Die
+    Feldgrenze zählt ZEICHEN und reicht allein nicht (2049 × „ä" sind 4098
+    Bytes); sie steht trotzdem da, weil sie im OpenAPI-Schema sichtbar ist.
+    Die Meldung enthält das Passwort nie.
+    """
+    if isinstance(v, str):
+        grund = passwort_fehler(v)
+        if grund is not None:
+            raise ValueError(grund)
     return v
 
 

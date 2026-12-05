@@ -2,17 +2,16 @@ import logging
 import os
 
 from fastapi import APIRouter, Depends, HTTPException
-from passlib.context import CryptContext
 from sqlalchemy.orm import Session
 
 from app.database import get_db
 from app.models.setting import AppSetting
 from app.schemas.setting import DEFAULTS, SECRET_KEYS, PasswordChange, SettingsResponse, SettingsUpdate
+from app.services.passwort import UngueltigesPasswort, passwort_hashen, passwort_passt
 from app.services.zahlen import einstellung_als_zahl
 
 log = logging.getLogger(__name__)
 router = APIRouter(prefix="/settings", tags=["settings"])
-pwd_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
 
 
 def _get_all(db: Session) -> dict[str, str]:
@@ -92,9 +91,16 @@ def change_password(data: PasswordChange, db: Session = Depends(get_db)):
         stored_hash_row.value if stored_hash_row
         else os.getenv("APP_PASSWORD_HASH", "")
     )
-    if not current_hash or not pwd_context.verify(data.current_password, current_hash):
+    # #130: passwort_passt/passwort_hashen werfen nie wegen des Klartexts
+    # (vorher: PasswordSizeError aus passlib → 500).
+    if not passwort_passt(data.current_password, current_hash):
         raise HTTPException(status_code=400, detail="Aktuelles Passwort falsch")
-    new_hash = pwd_context.hash(data.new_password)
+    try:
+        new_hash = passwort_hashen(data.new_password)
+    except UngueltigesPasswort as exc:
+        # Netz hinter dem Schema (PasswordChange lehnt solche Werte schon mit
+        # 422 ab). Die Meldung enthält das Passwort nicht.
+        raise HTTPException(status_code=422, detail=f"Neues Passwort ungültig: {exc}") from None
     _set(db, "app_password_hash", new_hash)
     db.commit()
     return {"detail": "Passwort geändert"}

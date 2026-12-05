@@ -6,6 +6,7 @@ import { refreshSettings } from "@/lib/useSettings";
 import { APP_VERSION } from "@/lib/version";
 import { openWhatsNew } from "@/lib/whatsnew";
 import { useI18n } from "@/lib/i18n";
+import { fehlerText } from "@/lib/fehlerText";
 import BottomNavSettings from "@/components/BottomNavSettings";
 
 const SECTION = "bg-pokemon-card rounded-lg p-5 space-y-4";
@@ -236,8 +237,7 @@ export default function SettingsPage() {
       // Harte Neuladung: alle Caches/Listen spiegeln danach den Backup-Stand.
       setTimeout(() => window.location.reload(), 800);
     } catch (e: unknown) {
-      const msg = (e as { response?: { data?: { detail?: string } } })?.response?.data?.detail;
-      toast.error(msg ?? t.settings_restore_error);
+      toast.error(fehlerText(e, { fallback: t.settings_restore_error, ungueltig: t.settings_restore_invalid }));
       setRestoring(false);
     }
   };
@@ -251,8 +251,16 @@ export default function SettingsPage() {
       setPw({ current: "", next: "", confirm: "" });
       toast.success(t.settings_pw_changed);
     } catch (e: unknown) {
-      const msg = (e as { response?: { data?: { detail?: string } } })?.response?.data?.detail;
-      toast.error(msg ?? t.settings_pw_change_error);
+      toast.error(
+        fehlerText(e, {
+          fallback: t.settings_pw_change_error,
+          ungueltig: t.settings_pw_invalid,
+          felder: {
+            current_password: t.settings_pw_current_invalid,
+            new_password: t.settings_pw_new_invalid,
+          },
+        }),
+      );
     } finally {
       setPwSaving(false);
     }
