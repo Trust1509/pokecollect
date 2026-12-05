@@ -1,0 +1,87 @@
+# Eigener Geheimnis-Scanner (#115, Owner-Entscheid 24.10.2026): gitleaks über
+# die ausgehenden Commits (Hook .githooks/pre-push) und über die ganze Historie
+# (CI-Job „Geheimnisse“). Aufruf nur über scripts/geheimnis-scan.sh — dort ist
+# das Abbild gepinnt und --redact gesetzt.
+#
+# WARUM zusätzlich zur Plattform: GitHubs Scan kennt nur die Formate seiner
+# Partner-Anbieter. Ein selbst vergebenes Passwort oder ein eigenes Token in
+# Konfiguration findet er nicht (CLAUDE.md, „Sicherheit“, Regel 1).
+#
+# Die Standardregeln von gitleaks bleiben an (useDefault). Dazu zwei eigene:
+# Zuweisungen an die Geheimnis-Variablen DIESES Projekts — auch ein Passwort
+# mit wenig Zufall, das generic-api-key wegen der Entropie-Schwelle übersieht —
+# und bcrypt-Hashes (APP_PASSWORD_HASH).
+#
+# AUSNAHMEN nur hier, als exakter Wert mit Grund (eine Ausnahme: das enge
+# Platzhalter-Muster unten), nie als Pfad: Eine Pfad-Ausnahme ließe auch ein
+# echtes Geheimnis in derselben Datei durch. Werte statt Fingerprints, weil ein
+# Fingerprint am Commit hängt — nach einem Squash oder Rebase hätte dieselbe
+# Zeile einen neuen und machte die CI rot. `gitleaks:allow` in einer Zeile und
+# eine .gitleaksignore wirken NICHT (Schalter in scripts/geheimnis-scan.sh).
+# GRENZE: Wer einen echten Wert gleich einem dieser Wegwerf-Werte setzt (etwa
+# POSTGRES_PASSWORD=pokecollect auf dem Server), wird nicht gemeldet. Die Liste
+# bleibt deshalb kurz, und jeder Wert ist erkennbar ein Wegwerf-Wert.
+
+title = "PokéCollect"
+
+[extend]
+useDefault = true
+
+[[rules]]
+id = "pokecollect-geheimnis-variable"
+description = "Zuweisung an eine Geheimnis-Variable des Projekts"
+# Name (auch mit Vorsatz wie MY_JWT_SECRET), dann = oder :, dann ein Wert.
+# Ein Wert, der mit $ beginnt, ist ein Verweis (${VAR}, $(befehl)) und zählt
+# nicht; im Wert sind $, #, ( und ) erlaubt — übliche Zeichen in Passwörtern
+# (Gegenprüfer #115: Sommergarten$2026 ging vorher durch).
+# Nur GROSS geschriebene Namen (Umgebungsvariablen in .env, Compose, Workflow,
+# Shell): Felder im Code wie `gemini_api_key: str` sind Typangaben, keine Werte.
+# Trenner und Wert auf DERSELBEN Zeile ([ \t] statt \s) — sonst griffe die
+# Regel über eine leere Zuweisung in die nächste Zeile. Der Wert endet an
+# Leerraum, Anführungszeichen, Komma, Semikolon oder Backtick (Markdown).
+# GRENZE: Ein Wert unter sechs Zeichen, ein Wert mit Leerzeichen, Komma oder
+# Semikolon (gemeldet wird nur der Teil davor, ab sechs Zeichen) und ein Name,
+# der hier fehlt, bleiben unerkannt; für sie gelten nur die Standardregeln.
+regex = '''(?:^|[^A-Za-z0-9])(?:JWT_SECRET|APP_PASSWORD(?:_HASH)?|GEMINI_API_KEY|CARDMARKET_(?:APP|ACCESS)_(?:TOKEN|SECRET)|POSTGRES_PASSWORD)["']?[ \t]*[:=][ \t]*["']?([^\s"'$,;`][^\s"',;`]{5,})'''
+secretGroup = 1
+keywords = ["JWT_SECRET", "APP_PASSWORD", "GEMINI_API_KEY", "CARDMARKET_", "POSTGRES_PASSWORD"]
+
+[[rules]]
+id = "pokecollect-bcrypt-hash"
+description = "bcrypt-Hash (etwa APP_PASSWORD_HASH)"
+regex = '''\$2[aby]\$[0-9]{2}\$[./A-Za-z0-9]{53}'''
+keywords = ["$2a$", "$2b$", "$2y$"]
+
+[[allowlists]]
+description = "Erfundene Wegwerf-Werte aus Tests, Gate, CI und Teststand (je Wert der Grund in der Zeile darüber)"
+regexTarget = "secret"
+regexes = [
+  # bcrypt("teststand"): Start-Guard in CI, Gate und Rauchtest (ci.yml, security-scan.yml)
+  '''^\$2b\$12\$DeEohIVnaJLbl/RfAGZYjONLbnSdt4h0PByR61DSe87ZU3tmaJb9G$''',
+  # Standard-Hash für „changeme“ im ersten Stand von backend/app/api/v1/auth.py (3ea2ec2, längst entfernt)
+  '''^\$2b\$12\$EixZaYVK1fsbw1ZfbX3OXePaWxn96p36WQoeG6Lruj3vjPGga31lW$''',
+  # Testpasswort in backend/tests/test_130_login_passwort.py (#130)
+  '''^neues-passwort-130$''',
+  # absichtlich ungültiges JWT im Rauchtest (e2e/tests/smoke.spec.ts)
+  '''^eyJhbGciOiJIUzI1NiJ9\.e30\.ungueltige-signatur$''',
+  # Maskierungs-Test (backend/tests/test_settings_masking.py)
+  '''^sk-test-1234-ABCD$''',
+  # Platzhalter in Anleitungen (deploy/README.md: <bcrypt_hash>, <sicheres_passwort>)
+  # (nur Kleinbuchstaben, Umlaute und Unterstrich — ein echter Wert in spitzen
+  # Klammern fällt also nicht darunter)
+  '''^<[a-zäöüß_]+>$''',
+  # Platzhalter der ersten .env.example und deploy/README.md (3ea2ec2)
+  '''^(?:generate_a_long_random_string_here|change_me_in_production)$''',
+  # Wegwerf-Postgres von Gate, CI, Fuzzing, Teststand und Rauchtest
+  '''^pokecollect$''',
+  # JWT-Schlüssel der Wegwerf-Stapel: CI, Fuzzing, Gate, Rauchtest, Teststand
+  '''^(?:ci|fuzz|gate|smoke|teststand)-secret$''',
+  # Login des Rauchtest-Stapels (docker-compose.smoke.yml; Hash oben)
+  '''^teststand$''',
+  # Kommentar `APP_PASSWORD_HASH: bcrypt("teststand")` in scripts/gates.sh und
+  # ci.yml — der Wert endet am Anführungszeichen
+  '''^bcrypt\($''',
+  # sed-Ausdruck in deploy/README.md (a34d5e5), der $ im Hash für Compose
+  # verdoppelt: `sed -i '/^APP_PASSWORD_HASH=/s/\$/$$/g'`
+  '''^/s/\\\$/\$\$/g$''',
+]

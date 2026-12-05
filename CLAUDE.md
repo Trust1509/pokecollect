@@ -70,7 +70,8 @@ dort wirklich existieren. Ein Skill ist eine *Methode*, der Prozess ist die
    ist die wörtliche Nennung unbedenklich. Mechanisch erzwungen durch
    `.githooks/commit-msg` — **einmalig je Arbeitskopie aktivieren:**
    `git config core.hooksPath .githooks`. Hintergrund und Vorfall:
-   `docs/agents/lehren.md` §19.
+   `docs/agents/lehren.md` §19. Dieselbe Einstellung schaltet auch den
+   Geheimnis-Scan vor dem Push ein (`.githooks/pre-push`, #115; braucht Docker).
 4. **Je Issue ein Commit; Gates je CODE-Commit:** Tests + Typecheck + Build
    lokal grün (`scripts/gates.sh`), CI auf main grün. Reine Doku-Commits
    brauchen die Code-Gates nicht — **wohl aber Gate P, sobald sie `CLAUDE.md`
@@ -212,7 +213,8 @@ muss, ist deshalb Standard, nicht Option. Konkret:
   laufen zwei Teile von `gates.sh`: die Was-ist-neu-Parität (Gate 0) und die
   Paritäts-Prüfungen Gate ↔ CI im Web-Gate (`grep` auf `ci.yml`) — wer sie
   auslässt, macht nichts rot (`docs/agents/lehren.md` §10). Die
-  Prozess-Werkzeuge (Gate P: Selbstprobe des commit-msg-Hooks, Brief-Selbstprobe,
+  Prozess-Werkzeuge (Gate P: Selbstprobe des commit-msg-Hooks, Selbstprobe des
+  Geheimnis-Scans (#115), Brief-Selbstprobe,
   Selbstprobe der Zählung, Wächter-Selbstprobe, Selbstprobe von `ast-gleich.py`, Lehren-Verweise) fährt
   seit #106 auch die CI, als einzigen Teil über `gates.sh prozess` selbst.
 - **Rechner-Sperre für jeden schweren Lauf** — was als schwer gilt (auch
@@ -300,8 +302,8 @@ muss, ist deshalb Standard, nicht Option. Konkret:
      öffentliche Repos, verifiziert 04.09.: `secret_scanning: enabled`,
      `secret_scanning_push_protection: enabled`, 0 offene Alerts). Nach der
      Probe der Vorlage erkennen sie nur die Formate der Partner-Anbieter;
-     deshalb kommt ein eigener Scanner dazu (Punkt 1 der vier Regeln unten,
-     Bau in #115). Push Protection
+     deshalb läuft ein eigener Scanner dazu (Punkt 1 der vier Regeln unten,
+     #115). Push Protection
      blockiert einen erkannten Schlüssel schon beim Push; wird ein Push
      deshalb abgelehnt: **nicht umgehen**, sondern den Wert aus der Änderung
      nehmen und dem Owner melden.
@@ -323,7 +325,14 @@ muss, ist deshalb Standard, nicht Option. Konkret:
   Owner-Entscheid):
   1. **Geheimnis-Scan: Plattform UND eigener Scanner** (Owner, 24.10.2026;
      ersetzt den Entscheid „nur Plattform" vom 06.09.2026). Die gewählte
-     Form steht in #115; bis der Scanner steht, gilt nur die Plattform. Hintergrund: Die Vorlage führt seit v1.15.0 „Plattform UND
+     Form steht in #115 und ist gebaut: gitleaks im Container mit der
+     Konfiguration `.gitleaks.toml` (Standardregeln plus Projekt-Variablen und
+     bcrypt-Hashes; Ausnahmen nur als exakter Wert mit Grund), aufgerufen nur
+     über `scripts/geheimnis-scan.sh` — vor dem Push über die ausgehenden
+     Commits (`.githooks/pre-push`, umgehbar mit `--no-verify`) und in jedem
+     CI-Lauf über die ganze Historie samt Pull-Refs (Job „Geheimnisse“ in
+     `ci.yml`). Meldet einer der beiden einen Fund: wie bei Push Protection
+     nicht umgehen, Wert aus der Änderung nehmen, Owner melden. Hintergrund: Die Vorlage führt seit v1.15.0 „Plattform UND
      eigener Scanner" — der Plattform-Scan kennt nur die Muster seiner
      Partner-Anbieter (selbst vergebene Schlüssel fand in einer Probe mit
      sechs Fixtures nur ein eigener Scanner). Ihr zweiter Grund, öffentliche

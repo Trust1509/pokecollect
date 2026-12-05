@@ -107,8 +107,17 @@ whatsnew_paritaet_gate() {
 # kein git (gemessen 24.10.2026: `command -v git` → 127). Unter Git Bash rund
 # eine halbe bis eine Minute, je nach Last.
 prozess_gate() {
-  echo "── Gate P: Prozess-Werkzeuge (commit-msg-Hook, Brief-Prüfskript, Zähl-Selbstprobe, Wächter-Selbstprobe, ast-gleich, Lehren-Verweise) ──"
+  echo "── Gate P: Prozess-Werkzeuge (commit-msg-Hook, Geheimnis-Scan, Brief-Prüfskript, Zähl-Selbstprobe, Wächter-Selbstprobe, ast-gleich, Lehren-Verweise) ──"
   sh "$ROOT/scripts/commit-msg-selbsttest.sh"
+  # #115: Hook vor dem Push, Scan-Skript und .gitleaks.toml mit echten
+  # git-push-Aufrufen und dem echten gitleaks-Abbild. Auf dem HOST wie die
+  # commit-msg-Probe (braucht git UND Docker).
+  sh "$ROOT/scripts/geheimnis-scan-selbsttest.sh"
+  # #115: Ohne den Job prüft niemand die Historie, und der Hook lässt sich mit
+  # --no-verify umgehen. Die Selbstprobe des Scanners sähe das nicht; was
+  # geprüft wird und die Grenzen stehen im Kopf des Prüfskripts.
+  sh "$ROOT/scripts/ci-geheimnisse-pruefen.sh" --selbstprobe "$ROOT/.github/workflows/ci.yml"
+  sh "$ROOT/scripts/ci-geheimnisse-pruefen.sh" "$ROOT/.github/workflows/ci.yml"
   # #116: Ausführbit des Hooks im Git-Index. Unter Windows bemerkt die
   # Selbstprobe einen Rückfall auf 100644 nicht (git führt den Hook dort
   # trotzdem aus); auf Linux und Mac ignoriert git ihn dann still. Nur in einer
@@ -121,19 +130,22 @@ prozess_gate() {
   # fände kein Repo. Die GIT_*-Umgebung wird abgeschottet wie in der
   # Selbstprobe: Mit geerbtem GIT_DIR/GIT_INDEX_FILE las die Prüfung ein fremdes
   # Repo und meldete grün (gemessen, Panel #116).
-  if [ -e "$ROOT/.git" ]; then
-    hook_modi=$(cd "$ROOT" && unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY \
-                  GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_COMMON_DIR GIT_CEILING_DIRECTORIES &&
-                printf '%s %s' "$(git ls-files -s .githooks/commit-msg | cut -c1-6)" \
-                               "$(git ls-tree HEAD .githooks/commit-msg | cut -c1-6)")
-    if [ "$hook_modi" != "100755 100755" ]; then
-      echo "FEHLER: .githooks/commit-msg hat Modus '$hook_modi' (Index HEAD) statt 100755 — auf Linux/Mac ignoriert git den Hook."
-      exit 1
+  # Seit #115 für beide Hooks.
+  for hook in commit-msg pre-push; do
+    if [ -e "$ROOT/.git" ]; then
+      hook_modi=$(cd "$ROOT" && unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY \
+                    GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_COMMON_DIR GIT_CEILING_DIRECTORIES &&
+                  printf '%s %s' "$(git ls-files -s ".githooks/$hook" | cut -c1-6)" \
+                                 "$(git ls-tree HEAD ".githooks/$hook" | cut -c1-6)")
+      if [ "$hook_modi" != "100755 100755" ]; then
+        echo "FEHLER: .githooks/$hook hat Modus '$hook_modi' (Index HEAD) statt 100755 — auf Linux/Mac ignoriert git den Hook."
+        exit 1
+      fi
+      echo "$hook-Hook in Index und HEAD ausführbar (100755)"
+    else
+      echo "Modus des $hook-Hooks NICHT geprüft: kein Git-Arbeitsbaum"
     fi
-    echo "commit-msg-Hook in Index und HEAD ausführbar (100755)"
-  else
-    echo "Modus des commit-msg-Hooks NICHT geprüft: kein Git-Arbeitsbaum"
-  fi
+  done
   # #106: Ohne Job, Lauf und Zählung in ci.yml prüft die CI nichts mehr; die Zählung
   # sähe das nicht, sie läuft dann ja nicht.
   sh "$ROOT/scripts/ci-gate-p-pruefen.sh" "$ROOT/.github/workflows/ci.yml" || exit 1

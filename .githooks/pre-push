@@ -1,0 +1,76 @@
+#!/bin/sh
+# Geheimnis-Scan vor dem Push (#115, Owner-Entscheid 24.10.2026): gitleaks über
+# die hinzugefügten Zeilen und Nachrichten der AUSGEHENDEN Commits und Tags,
+# Werte geschwärzt. Die Arbeit macht scripts/geheimnis-scan.sh; hier steht nur,
+# welche Commits ausgehen.
+#
+# „Ausgehend“ = vom gepushten Stand aus erreichbar und auf KEINEM Ref, den das
+# Ziel des Pushes JETZT hat (git ls-remote auf die URL, die git als zweites
+# Argument übergibt — nicht auf den Remote-Namen: Mit remote.<n>.pushurl oder
+# pushInsteadOf fragte der Name das Fetch-Remote, und ein Commit, den nur
+# dieses kannte, ging ungeprüft an das Push-Remote; Blindprüfer #115,
+# Nacharbeit 1, gemessen). Nicht die lokalen Tracking-Refs: Ein
+# veralteter origin/<zweig> nach einer Löschung auf dem Server hätte einen
+# Geheimnis-Commit verdeckt (Blind- und Gegenprüfer #115, gemessen). Ein Ref
+# des Remotes, dessen Commit hier unbekannt ist, verdeckt nichts — dann wird
+# mehr geprüft, nicht weniger.
+#
+# Abgelehnt wird bei einem Fund UND wenn der Scan nicht laufen konnte (Docker
+# aus, Remote nicht erreichbar, git scheitert): Ein Scanner, der nicht lief,
+# ist kein grüner Scanner.
+#
+# GRENZEN (wie beim commit-msg-Hook): wirkt nur mit core.hooksPath je
+# Arbeitskopie und lässt sich mit `git push --no-verify` umgehen. Deshalb
+# scannt die CI bei jedem Lauf die ganze Historie (Job „Geheimnisse“ in
+# ci.yml). Ein Geheimnis, das schon auf dem Server liegt, findet dieser Hook
+# nicht mehr — er sieht nur, was jetzt hinausgeht.
+#
+# Aktivieren (einmalig je Arbeitskopie):
+#     git config core.hooksPath .githooks
+# Selbstprobe mit echten git-push-Aufrufen: scripts/geheimnis-scan-selbsttest.sh
+
+set -u
+REMOTE=${1:?pre-push ohne Remote-Namen}
+ZIEL=${2:?pre-push ohne Remote-URL}
+WURZEL=$(git rev-parse --show-toplevel) || { echo "pre-push: kein git-Arbeitsbaum — Push abgelehnt."; exit 1; }
+SCAN="$WURZEL/scripts/geheimnis-scan.sh"
+[ -f "$SCAN" ] || { echo "pre-push: $SCAN fehlt — Push abgelehnt."; exit 1; }
+T=$(mktemp -d "${TMPDIR:-/tmp}/pre-push.XXXXXX") || { echo "pre-push: mktemp scheiterte — Push abgelehnt."; exit 1; }
+trap 'rm -rf "$T"' EXIT INT TERM
+
+# Die Ref-Liste von git zuerst ganz lesen: ls-remote und der Scan dürfen die
+# Standardeingabe nicht verbrauchen.
+cat > "$T/refs.txt" || { echo "pre-push: Ref-Liste nicht lesbar — Push abgelehnt."; exit 1; }
+
+# Was das Ziel jetzt hat, soweit der Commit hier bekannt ist → ^<sha>, eine
+# Zeile je Ref. Ein Aufruf von cat-file für alle Refs, nicht einer je Ref
+# (rund 27 ms je Ref und Push; Blindprüfer #115, Nacharbeit 1).
+git ls-remote "$ZIEL" > "$T/remote.txt" < /dev/null \
+  || { echo "pre-push: git ls-remote ($REMOTE) scheiterte — Push abgelehnt."; exit 1; }
+awk '{ print $1 "^{commit}" }' "$T/remote.txt" > "$T/frage.txt" \
+  || { echo "pre-push: awk scheiterte — Push abgelehnt."; exit 1; }
+git cat-file --batch-check='%(objecttype) %(objectname)' < "$T/frage.txt" > "$T/antwort.txt" \
+  || { echo "pre-push: git cat-file scheiterte — Push abgelehnt."; exit 1; }
+awk '$1 == "commit" { print "^" $2 }' "$T/antwort.txt" > "$T/aus.txt" \
+  || { echo "pre-push: awk scheiterte — Push abgelehnt."; exit 1; }
+
+ergebnis=0
+# git liefert je Ref eine Zeile: <lokaler Ref> <lokaler SHA> <entfernter Ref> <entfernter SHA>
+while read -r lref lsha rref rsha; do
+  [ -n "$lsha" ] || continue
+  case $lsha in
+    *[!0]*) ;;
+    *) continue ;;    # nur Nullen: Löschen eines Refs, nichts geht hinaus
+  esac
+  echo "pre-push: prüfe $lref → $rref"
+  # Ausschlüsse über die Standardeingabe (--stdin), nicht als Argumente: Ab
+  # etwa 750 Refs sprengten sie die Befehlszeile, und jeder Push scheiterte
+  # (Blindprüfer #115, Nacharbeit 1, gemessen).
+  sh "$SCAN" bereich "$lsha" --stdin < "$T/aus.txt"
+  rc=$?
+  if [ "$rc" -ne 0 ]; then
+    [ "$rc" -eq 1 ] || echo "pre-push: Scan nicht gelaufen (Exit $rc) — Push abgelehnt."
+    ergebnis=1
+  fi
+done < "$T/refs.txt"
+exit "$ergebnis"

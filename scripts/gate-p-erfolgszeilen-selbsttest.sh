@@ -8,7 +8,7 @@ set -eu
 
 HIER=$(cd "$(dirname "$0")" && pwd)
 ZAEHLER="$HIER/gate-p-erfolgszeilen.sh"
-MINDEST=85
+MINDEST=109
 FAELLE=0
 TMP=$(mktemp -d "${TMPDIR:-/tmp}/gate-p-probe.XXXXXX")
 trap 'rm -rf "$TMP"' EXIT
@@ -16,10 +16,14 @@ trap 'rm -rf "$TMP"' EXIT
 cat > "$TMP/gut" <<'EOF'
 ── Kopfzeile ──
 commit-msg-Selbstprobe gruen: 43 Faelle (mindestens 43) mit echten git-commit-Aufrufen (-m, -F), gespeicherte Nachricht verglichen, gegen /w/.githooks/commit-msg
+Geheimnis-Scan-Selbstprobe grün: 196 Prüfungen in 45 Fällen
+ci-geheimnisse-pruefen Selbstprobe grün: 11 Verstümmelungen erkannt
+ci.yml scannt die ganze Historie auf Geheimnisse
 commit-msg-Hook in Index und HEAD ausführbar (100755)
+pre-push-Hook in Index und HEAD ausführbar (100755)
 ci.yml faehrt Gate P und die Zaehlung
 Selbstprobe gruen: 201 Laeufe. Gegen den Muster-Brief gemeldet (Kodierungen: utf8 cp1252 crlf).
-Zaehl-Selbstprobe gruen: 85 Faelle.
+Zaehl-Selbstprobe gruen: 109 Faelle.
 Waechter-Selbstprobe gruen: 628 Erwartungen = 597 feste + 31. Nicht geprueft: Vollstaendigkeit der Werkzeugliste.
 ast-gleich Selbstprobe gruen: 38 Erwartungen (GLEICH). Nicht geprueft: ob ein Kopftext WAHR ist.
 Selbstprobe gruen: 242 Erwartungen (Abschnitts- und Verweise). Nicht geprueft: das kann dieses Skript nicht.
@@ -51,7 +55,7 @@ verstuemmelt() {
 pruefe "Muster-Protokoll auf den Untergrenzen" 0 "$TMP/gut"
 
 # Jede Erfolgszeile: gestrichen, doppelt, eingerückt, mit Anhang, mit Vorsatz
-ANFAENGE='^commit-msg-Selbstprobe ^commit-msg-Hook ^ci\.yml ^Selbstprobe.gruen:.[0-9]+.Laeufe ^Zaehl-Selbstprobe ^Waechter-Selbstprobe ^ast-gleich ^Selbstprobe.gruen:.[0-9]+.Erwartungen ^Verweise ^✓'
+ANFAENGE='^commit-msg-Selbstprobe ^Geheimnis-Scan-Selbstprobe ^ci-geheimnisse-pruefen ^ci\.yml.scannt ^commit-msg-Hook ^pre-push-Hook ^ci\.yml.faehrt ^Selbstprobe.gruen:.[0-9]+.Laeufe ^Zaehl-Selbstprobe ^Waechter-Selbstprobe ^ast-gleich ^Selbstprobe.gruen:.[0-9]+.Erwartungen ^Verweise ^✓'
 for a in $ANFAENGE; do
     verstuemmelt "gestrichen: $a" 1 "/$a/d"
     verstuemmelt "doppelt: $a" 1 "/$a/p"
@@ -63,8 +67,11 @@ done
 # Jede Zahl: eins unter der Untergrenze, null, unsinnig groß bleibt zulässig
 verstuemmelt "commit-msg 42"     1 's/gruen: 43 Faelle/gruen: 42 Faelle/'
 verstuemmelt "commit-msg 0"      1 's/gruen: 43 Faelle/gruen: 0 Faelle/'
+verstuemmelt "Geheimnis-Scan 195" 1 's/grün: 196 Prüfungen/grün: 195 Prüfungen/'
+verstuemmelt "Geheimnis-Scan 44 Fälle" 1 's/in 45 Fällen/in 44 Fällen/'
+verstuemmelt "ci-geheimnisse 10" 1 's/grün: 11 Verstümmelungen/grün: 10 Verstümmelungen/'
 verstuemmelt "Brief 200"         1 's/gruen: 201 Laeufe/gruen: 200 Laeufe/'
-verstuemmelt "Zähl-Probe 84"     1 's/gruen: 85 Faelle/gruen: 84 Faelle/'
+verstuemmelt "Zähl-Probe 108"    1 's/gruen: 109 Faelle/gruen: 108 Faelle/'
 verstuemmelt "Wächter 596 feste" 1 's/= 597 feste/= 596 feste/'
 verstuemmelt "ast-gleich 37"     1 's/gruen: 38 Erw/gruen: 37 Erw/'
 verstuemmelt "Lehren-Probe 241"  1 's/gruen: 242 Erw/gruen: 241 Erw/'
@@ -77,6 +84,7 @@ verstuemmelt "Verweise höher"    0 's/gruen: 30 Verweise in 10/gruen: 31 Verwei
 verstuemmelt "fremder Hook" 1 's#/w/\.githooks/commit-msg$#/w/anderer-hook#'
 # Übersprungene Modus-Prüfung (git-archive-Auszug) belegt nichts
 verstuemmelt "Modus nicht geprüft" 1 's/^commit-msg-Hook in Index.*/Modus des commit-msg-Hooks NICHT geprueft: kein Git-Arbeitsbaum/'
+verstuemmelt "Modus pre-push nicht geprüft" 1 's/^pre-push-Hook in Index.*/Modus des pre-push-Hooks NICHT geprüft: kein Git-Arbeitsbaum/'
 
 : > "$TMP/leer"
 pruefe "leeres Protokoll" 1 "$TMP/leer"

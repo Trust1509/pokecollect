@@ -125,6 +125,29 @@ jobs:
       - name: Erfolgszeilen der Werkzeuge zählen
         run: sh scripts/gate-p-erfolgszeilen.sh "$RUNNER_TEMP/gate-p.log"
 
+  # Eigener Geheimnis-Scanner (#115), Stufe 2: Der Hook vor dem Push lässt sich
+  # mit --no-verify umgehen und wirkt nur mit core.hooksPath. Deshalb scannt
+  # dieser Job bei jedem Lauf die GANZE Historie aller Refs — also auch jeden
+  # Commit, der den Überspring-Marker trug. Gleiches Skript, gleiches Abbild,
+  # gleiche Konfiguration wie der Hook; die Werte erscheinen geschwärzt.
+  # Pull-Refs dazu (Muster aus dem Nachbarprojekt): Ein Geheimnis in einem nie
+  # gemergten Pull-Request liegt nur unter refs/pull/*. Ein Fund dort lässt
+  # sich nicht löschen — dann Wert widerrufen, Owner melden, und erst danach
+  # den Wert mit Grund in die Allowlist.
+  geheimnisse:
+    name: Geheimnisse (gitleaks, ganze Historie)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15   # siehe backend-Job
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false   # der Job schreibt nichts zurück
+      - name: Pull-Request-Refs holen
+        run: git fetch --no-tags "https://github.com/${GITHUB_REPOSITORY}.git" '+refs/pull/*/head:refs/remotes/origin/pull/*'
+      - name: Historie scannen
+        run: sh scripts/geheimnis-scan.sh historie "$GITHUB_WORKSPACE"
+
   web:
     name: Web (tsc + lint + next build)
     runs-on: ubuntu-latest
