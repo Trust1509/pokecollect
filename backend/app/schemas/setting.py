@@ -1,7 +1,8 @@
 from typing import Literal, Optional
 from pydantic import BaseModel, Field, field_validator
 
-from app.schemas._validators import reject_control_chars, reject_explicit_null, require_utf8
+from app.schemas._validators import reject_control_chars, reject_explicit_null, require_passwort, require_utf8
+from app.services.passwort import PASSWORT_MAX_BYTES
 
 
 DEFAULTS: dict[str, str] = {
@@ -121,8 +122,12 @@ class PasswordChange(BaseModel):
     # bcrypt-Hash in der DB — die Sperre schützt hier nichts, würde aber ein
     # bestehendes Passwort mit exotischem Zeichen unänderbar machen (Login
     # akzeptiert es ja weiterhin).
-    current_password: str
-    new_password: str
+    # #130: Grenze wie passlib (4096 Bytes); max_length zählt Zeichen und macht
+    # sie im OpenAPI-Schema sichtbar, die Bytes prüft require_passwort.
+    current_password: str = Field(max_length=PASSWORT_MAX_BYTES)
+    new_password: str = Field(max_length=PASSWORT_MAX_BYTES)
 
     # #117: nicht kodierbares Passwort → 422 statt 500 aus bcrypt
     _v_utf8 = field_validator("*", mode="before")(require_utf8)
+    # #130: zu langes Passwort → 422 statt 500 aus passlib (PasswordSizeError)
+    _v_passwort = field_validator("current_password", "new_password")(require_passwort)

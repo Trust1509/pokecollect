@@ -1,16 +1,15 @@
+import hmac
 import os
 from datetime import datetime, timedelta
 
 from fastapi import APIRouter, HTTPException, status
 import jwt
-from passlib.context import CryptContext
 
 from app.config import settings
 from app.schemas.auth import LoginRequest, TokenResponse
+from app.services.passwort import passwort_passt
 
 router = APIRouter(prefix="/auth", tags=["auth"])
-
-pwd_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
 
 # Single-User: Zugangsdaten aus Env (APP_USERNAME + APP_PASSWORD_HASH, bcrypt).
 # Es gibt KEINEN Default-Hash mehr — ohne konfiguriertes Passwort verweigert
@@ -36,7 +35,18 @@ def _get_password_hash() -> str:
 @router.post("/login", response_model=TokenResponse)
 def login(data: LoginRequest):
     stored_hash = _get_password_hash()
-    if not stored_hash or data.username != _USERNAME or not pwd_context.verify(data.password, stored_hash):
+    # #130: Das Passwort wird IMMER geprüft, auch bei falschem Namen. Vorher
+    # erreichte nur der richtige Name passlib — ein übergroßes Passwort gab dann
+    # 500 statt 401, und ein falscher Name sparte das bcrypt (~0,2 s): Beides
+    # verriet, ob der Name stimmt. Den Namen vergleicht compare_digest aus
+    # demselben Grund. surrogatepass: kodieren darf hier nie werfen (das Schema
+    # lehnt nicht kodierbare Namen ohnehin ab, require_utf8).
+    name_passt = hmac.compare_digest(
+        data.username.encode("utf-8", "surrogatepass"),
+        _USERNAME.encode("utf-8", "surrogatepass"),
+    )
+    passwort_ok = passwort_passt(data.password, stored_hash)
+    if not (name_passt and passwort_ok):
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Ungültige Anmeldedaten",

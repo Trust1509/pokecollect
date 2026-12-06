@@ -571,6 +571,9 @@ const DE = {
   settings_pw_too_short: "Neues Passwort muss mind. 8 Zeichen haben",
   settings_pw_changed: "Passwort geändert",
   settings_pw_change_error: "Fehler beim Ändern",
+  settings_pw_invalid: "Eingabe ungültig – bitte die Passwortfelder prüfen",
+  settings_pw_current_invalid: "Aktuelles Passwort ungültig: zu lang (höchstens 4096 Bytes) oder mit unzulässigen Zeichen",
+  settings_pw_new_invalid: "Neues Passwort ungültig: zu lang (höchstens 4096 Bytes) oder mit unzulässigen Zeichen",
   settings_logout: "Abmelden",
   settings_section_data: "Daten",
   settings_data_hint: "Sammlung als CSV exportieren (Excel-tauglich, alle Kartenfelder) oder ein komplettes Backup als ZIP herunterladen (Datenbank inkl. Einstellungen + eigene Fotos).",
@@ -587,6 +590,7 @@ const DE = {
   settings_restore_confirm: "Wirklich fortfahren? Alle aktuellen Daten und Fotos werden durch das Backup ersetzt. Dieser Schritt kann nicht rückgängig gemacht werden.",
   settings_restore_success: "Backup eingespielt — Seite wird neu geladen …",
   settings_restore_error: "Wiederherstellung fehlgeschlagen",
+  settings_restore_invalid: "Wiederherstellung abgelehnt – die Anfrage war unvollständig oder ungültig",
 
   // Login (/login)
   login_title: "Anmelden",
@@ -596,6 +600,11 @@ const DE = {
   login_submitting: "Anmelden …",
   login_failed: "Anmeldung fehlgeschlagen – Benutzername oder Passwort falsch",
   login_error: "Anmeldung nicht möglich – Server nicht erreichbar",
+  login_invalid: "Anmeldung abgelehnt – Eingabe ungültig",
+  login_server_error: "Anmeldung nicht möglich – Fehler auf dem Server",
+  login_too_many: "Anmeldung nicht möglich – zu viele Versuche, bitte später erneut versuchen",
+  login_pw_invalid: "Passwort ungültig: zu lang (höchstens 4096 Bytes) oder mit unzulässigen Zeichen",
+  login_username_invalid: "Benutzername ungültig: enthält unzulässige Zeichen",
 
   // "Was ist neu"-Box nach Updates (Issue #99)
   whatsnew_title: (v: string) => `Neu in Version ${v}`,
@@ -1144,6 +1153,9 @@ const EN: typeof DE = {
   settings_pw_too_short: "New password must have at least 8 characters",
   settings_pw_changed: "Password changed",
   settings_pw_change_error: "Error changing password",
+  settings_pw_invalid: "Invalid input – please check the password fields",
+  settings_pw_current_invalid: "Current password invalid: too long (max. 4096 bytes) or contains invalid characters",
+  settings_pw_new_invalid: "New password invalid: too long (max. 4096 bytes) or contains invalid characters",
   settings_logout: "Log out",
   settings_section_data: "Data",
   settings_data_hint: "Export your collection as CSV (Excel-friendly, all card fields) or download a complete backup as ZIP (database incl. settings + your own photos).",
@@ -1160,6 +1172,7 @@ const EN: typeof DE = {
   settings_restore_confirm: "Really continue? All current data and photos will be replaced by the backup. This step cannot be undone.",
   settings_restore_success: "Backup restored — reloading page …",
   settings_restore_error: "Restore failed",
+  settings_restore_invalid: "Restore rejected – the request was incomplete or invalid",
 
   // Login (/login)
   login_title: "Sign in",
@@ -1169,6 +1182,11 @@ const EN: typeof DE = {
   login_submitting: "Signing in …",
   login_failed: "Login failed – wrong username or password",
   login_error: "Login not possible – server unreachable",
+  login_invalid: "Login rejected – invalid input",
+  login_server_error: "Login not possible – server error",
+  login_too_many: "Login not possible – too many attempts, please try again later",
+  login_pw_invalid: "Password invalid: too long (max. 4096 bytes) or contains invalid characters",
+  login_username_invalid: "Username invalid: contains invalid characters",
 
   // "What's new" box after updates (Issue #99)
   whatsnew_title: (v: string) => `New in version ${v}`,

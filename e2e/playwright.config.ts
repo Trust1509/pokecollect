@@ -82,5 +82,15 @@ export default defineConfig({
       testMatch: /whatsnew\.spec\.ts/,
       use: { ...devices["Desktop Chrome"] },
     },
+    // #131 / Panel PR #135: Anzeige, wenn der Server ein Passwort ablehnt
+    // (Login und Passwortwechsel). Eigenes Projekt, weil die Login-Fälle ohne
+    // und der Passwortwechsel mit Anmeldung laufen. Der Wechsel schickt ein
+    // falsches aktuelles Passwort und kann den gemeinsamen Zugang so nicht ändern.
+    {
+      name: "passwort",
+      dependencies: ["setup"],
+      testMatch: /passwort\.spec\.ts/,
+      use: { ...devices["Desktop Chrome"], storageState: ".auth/state.json" },
+    },
   ],
 });

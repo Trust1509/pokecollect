@@ -35,6 +35,18 @@ export const T = {
   gespeichert: "Gespeichert",
   scan_titel: "Karten scannen",
   statistik_titel: "Statistiken",
+  // #131 / Panel PR #135: Anzeige bei abgelehnten Passwörtern (passwort.spec.ts)
+  login_pw_ungueltig: "Passwort ungültig: zu lang (höchstens 4096 Bytes) oder mit unzulässigen Zeichen",
+  login_nicht_erreichbar: "Anmeldung nicht möglich – Server nicht erreichbar",
+  login_zu_viele: "Anmeldung nicht möglich – zu viele Versuche, bitte später erneut versuchen",
+  login_abgelehnt: "Anmeldung abgelehnt – Eingabe ungültig",
+  pw_aktuell: "Aktuelles Passwort",
+  pw_neu: "Neues Passwort",
+  pw_bestaetigen: "Neues Passwort bestätigen",
+  pw_aendern: "Passwort ändern",
+  pw_neu_ungueltig: "Neues Passwort ungültig: zu lang (höchstens 4096 Bytes) oder mit unzulässigen Zeichen",
+  // Next.js ersetzt die Seite nach einem Absturz beim Rendern durch diesen Text.
+  anwendungsfehler: "Application error",
 };
 
 /** Eindeutiger Name je Lauf — Rauchtests dürfen sich nie an Altlasten stoßen. */
