@@ -63,13 +63,14 @@ async def run_with_session(fn, *args, **kwargs):
     """
     global _laufende_hintergrundlaeufe
     _laufende_hintergrundlaeufe += 1
-    db = SessionLocal()
+    # Der Zähler sinkt auch, wenn SessionLocal() oder close() wirft — sonst
+    # lehnte jeder weitere Restore mit 409 ab, bis die App neu startet (#143;
+    # der Konstruktor stand bis #147 außerhalb des try).
     try:
-        return await fn(db, *args, **kwargs)
-    finally:
-        # Der Zähler sinkt auch, wenn close() wirft — sonst lehnte jeder
-        # weitere Restore mit 409 ab, bis die App neu startet (#143).
+        db = SessionLocal()
         try:
-            db.close()
+            return await fn(db, *args, **kwargs)
         finally:
-            _laufende_hintergrundlaeufe -= 1
+            db.close()
+    finally:
+        _laufende_hintergrundlaeufe -= 1

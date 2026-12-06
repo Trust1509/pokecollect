@@ -591,6 +591,8 @@ const DE = {
   settings_restore_success: "Backup eingespielt — Seite wird neu geladen …",
   settings_restore_error: "Wiederherstellung fehlgeschlagen",
   settings_restore_invalid: "Wiederherstellung abgelehnt – die Anfrage war unvollständig oder ungültig",
+  settings_restore_conflict: "Wiederherstellung abgelehnt – gerade läuft eine andere Aktion auf der Datenbank, oder Reste einer früheren Wiederherstellung liegen noch im Bildordner. Es wurde nichts geändert.",
+  settings_restore_busy: "Die Datenbank war belegt oder hat die Anweisung abgebrochen – Wiederherstellung abgebrochen, es wurde nichts geändert. Bitte gleich erneut versuchen.",
 
   // Login (/login)
   login_title: "Anmelden",
@@ -1173,6 +1175,8 @@ const EN: typeof DE = {
   settings_restore_success: "Backup restored — reloading page …",
   settings_restore_error: "Restore failed",
   settings_restore_invalid: "Restore rejected – the request was incomplete or invalid",
+  settings_restore_conflict: "Restore refused – another action is running on the database, or leftovers of an earlier restore are still in the image folder. Nothing was changed.",
+  settings_restore_busy: "The database was busy or aborted the statement – restore aborted, nothing was changed. Please try again shortly.",
 
   // Login (/login)
   login_title: "Sign in",

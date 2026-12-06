@@ -1,5 +1,6 @@
 "use client";
 import { useEffect, useState } from "react";
+import axios from "axios";
 import toast from "react-hot-toast";
 import { settingsApi, cardApi, scanApi, pricesApi, catalogApi, dataApi, AppSettings, AppSettingsUpdate, ScanUsage, ScanModelSuggestion } from "@/lib/api";
 import { refreshSettings } from "@/lib/useSettings";
@@ -66,7 +67,7 @@ type SecretKey = keyof typeof EMPTY_SECRETS;
 const SCAN_SECRET_KEYS: SecretKey[] = ["gemini_api_key", "openai_api_key", "openrouter_api_key"];
 
 export default function SettingsPage() {
-  const { t } = useI18n();
+  const { t, lang } = useI18n();
   const [s, setS] = useState<AppSettings | null>(null);
   const [secrets, setSecrets] = useState({ ...EMPTY_SECRETS });
   const [saving, setSaving] = useState(false);
@@ -237,7 +238,16 @@ export default function SettingsPage() {
       // Harte Neuladung: alle Caches/Listen spiegeln danach den Backup-Stand.
       setTimeout(() => window.location.reload(), 800);
     } catch (e: unknown) {
-      toast.error(fehlerText(e, { fallback: t.settings_restore_error, ungueltig: t.settings_restore_invalid }));
+      // #147: 409 (andere Aktion läuft / Reste eines Restore) und 503 (Datenbank
+      // belegt oder Anweisung abgebrochen) schickt der Server nur auf Deutsch —
+      // in der englischen Oberfläche ein eigener Text je Status, in der
+      // deutschen der genauere Text des Servers.
+      const status = axios.isAxiosError(e) ? e.response?.status : undefined;
+      if (lang !== "DE" && (status === 409 || status === 503)) {
+        toast.error(status === 409 ? t.settings_restore_conflict : t.settings_restore_busy);
+      } else {
+        toast.error(fehlerText(e, { fallback: t.settings_restore_error, ungueltig: t.settings_restore_invalid }));
+      }
       setRestoring(false);
     }
   };

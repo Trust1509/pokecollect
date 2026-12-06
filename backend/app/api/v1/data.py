@@ -561,16 +561,19 @@ def _ist_backup_fehler(exc: BaseException) -> bool:
     return isinstance(exc, (StatementError, ValueError))
 
 
-# #143: SQLSTATEs, bei denen die Datenbank BELEGT war und Postgres die
-# Restore-Transaktion vor dem Commit zurückgerollt hat — nichts ist geändert,
-# ein zweiter Versuch kann gelingen. 55P03 = lock_timeout abgelaufen
-# (lock_not_available), 40P01 = Deadlock mit einer fremden Sitzung,
-# 57014 = von außen abgebrochen (statement_timeout, pg_cancel_backend).
+# #143: SQLSTATEs, bei denen die Datenbank BELEGT war oder die Anweisung
+# abgebrochen hat und Postgres die Restore-Transaktion zurückgerollt hat —
+# nichts ist geändert, ein zweiter Versuch kann gelingen. 55P03 = lock_timeout
+# abgelaufen (lock_not_available), 40P01 = Deadlock mit einer fremden Sitzung,
+# 57014 = Anweisung abgebrochen: pg_cancel_backend von außen ODER ein
+# statement_timeout, den die App selbst nicht setzt, die Datenbank oder die
+# Rolle aber vorgeben kann (#147: dann ist „belegt“ nicht sicher — Text und Log
+# sagen deshalb „abgebrochen“, nicht „von außen“).
 # NICHT hier: ein Verbindungsabbruch (08xxx) — da ist offen, ob der Commit
 # ankam; er bleibt 500 (Docstring von `_tabellen_einspielen`).
 _DATENBANK_BELEGT = {"55P03": "fremde Sperre länger als " + _RESTORE_SPERR_ZEITLIMIT,
                      "40P01": "Deadlock mit einer anderen Sitzung",
-                     "57014": "Anweisung von außen abgebrochen"}
+                     "57014": "Anweisung abgebrochen (Zeitlimit der Datenbank oder von außen)"}
 
 
 def _belegt_grund(exc: BaseException) -> str | None:
@@ -602,11 +605,18 @@ def _tabellen_einspielen(payload: dict, vor_commit=None) -> dict[str, int]:
         grund = _belegt_grund(exc)
         if grund:
             # #143: weder am Backup (400) noch ein Defekt (500) — die Datenbank war
-            # belegt. Die Transaktion ist zurückgerollt, der Bildtausch nie begonnen.
+            # belegt. Die Transaktion ist zurückgerollt. Kam der SQLSTATE erst beim
+            # COMMIT, war der Bildtausch schon gelaufen (`vor_commit`); den nimmt
+            # der Fehlerzweig in `restore` zurück, bevor dieser 503 hinausgeht —
+            # misslingt das, wird daraus ein ehrlicher 500 (#147, Blindprüfer #143).
+            # „Nichts geändert“ meint Daten und Bilder: Die Sequenzen hat
+            # `_sequenzen_nachziehen` womöglich schon angehoben — setval ist nicht
+            # transaktional, hebt aber nur an (#142 NA2); keine Zeile ändert sich
+            # (Fremdprüfer #147).
             logger.warning("Restore: %s — abgebrochen.", grund)
             raise HTTPException(
                 status_code=503,
-                detail="Die Datenbank ist gerade durch eine andere Aktion belegt. "
+                detail="Die Datenbank war belegt oder hat die Anweisung abgebrochen. "
                        "Restore abgebrochen, es wurde nichts geändert — bitte gleich erneut versuchen.",
             ) from None
         if not _ist_backup_fehler(exc):
@@ -653,11 +663,18 @@ async def restore(file: UploadFile = File(...), confirm: str = Form("")):
     # - Arbeit außerhalb von `run_with_session`, die zwischen zwei Transaktionen
     #   gerade keine Verbindung hält (heute hält jede solche Funktion eine
     #   Transaktion über ihre Wartezeiten; erzwungen ist das nicht).
+    # - Eine Anfrage mit `get_db` hält ihre Verbindung bis nach ihren
+    #   BackgroundTasks (Blindprüfer #143; nicht selbst nachgemessen). Das Fenster
+    #   für 409 ist dadurch länger als nötig — es lehnt mehr ab, nie weniger
+    #   (#147, hingenommen).
     # Der Restore selbst hält hier noch keine Verbindung (keine `get_db`-Abhängigkeit).
-    if hintergrundlaeufe_aktiv() or verbindungen_ausgeliehen():
+    # Beide Zähler genau einmal lesen: Entscheidung und Log zeigen denselben
+    # Stand (#147: das Log las sie ein zweites Mal).
+    laeufe, ausgeliehen = hintergrundlaeufe_aktiv(), verbindungen_ausgeliehen()
+    if laeufe or ausgeliehen:
         logger.warning(
             "Restore abgelehnt (409): andere Datenbank-Arbeit läuft (Hintergrundläufe=%s, "
-            "ausgeliehene Verbindungen=%s).", hintergrundlaeufe_aktiv(), verbindungen_ausgeliehen(),
+            "ausgeliehene Verbindungen=%s).", laeufe, ausgeliehen,
         )
         raise HTTPException(
             status_code=409,

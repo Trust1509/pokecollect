@@ -7,12 +7,22 @@ Engine, keine Session an `engine` vorbei, keine rohe Treiber-Verbindung.
 
 Erlaubt ist je Aufrufstelle, nicht je Datei: genau EIN `create_engine` und
 genau EIN `sessionmaker` in `database.py`; ein zweiter dort ist ein Fund.
-Umbenennungen beim Import (`create_engine as ce`) werden aufgelöst, ein
-Umbinden der Fabrik (`SessionLocal.configure(...)`) ist ein Fund.
+Umbenennungen beim Import (`create_engine as ce`) werden aufgelöst. Ein
+Umbinden der Fabrik ist ein Fund (#147 und NA1): jeder Zugriff auf `<x>.kw`,
+jedes Schreiben auf `<x>.bind`, jedes Argument `bind=`, `binds=` oder
+`bind_arguments=` und jedes `configure(**...)`. `.connect()` ist nur auf der
+EINEN Engine erlaubt — dem Namen, den `from app.database import engine [as x]`
+bindet, `database.engine` und `app.database.engine`, auch hinter
+`.execution_options(...)`; ein `engine` aus einem anderen Modul ist schon beim
+Import ein Fund. Die Selbstprobe unten listet je Form eine Zeile.
 
-GRENZE (statische Prüfung): Dynamische Formen — `getattr(sqlalchemy, "create_"
-"engine")`, `importlib.import_module("psycopg2")`, ein über eine Variable
-weitergereichter Konstruktor — sieht der Scan nicht. Ebenso wenig einen Lauf,
+GRENZE (statische Prüfung, die Liste der Formen ist eine Aufzählung, keine
+Garantie): Dynamische Formen — `getattr(sqlalchemy, "create_" "engine")`,
+`importlib.import_module("psycopg2")`, ein über eine Variable weitergereichter
+Konstruktor oder eine Engine, `setattr(fabrik, "kw", ...)`, `vars(fabrik)` —
+sieht der Scan nicht; ebenso wenig `.begin()` auf einer fremden Engine (der
+Name `begin` gehört auch Sessions und Verbindungen und wird nicht geprüft) und
+keine Engine, die eine Bibliothek außerhalb von `app/` baut. Ebenso wenig einen Lauf,
 der committet und danach weiter wartet und schreibt: Der Scan prüft die
 Verbindungsquelle, nicht die Form der Transaktionen. Die laufende Probe über die
 echten Einstiege (Bild-Nachladen, Backfill, eigene Session) steht in
@@ -28,11 +38,15 @@ APP = Path(__file__).resolve().parent.parent / "app"
 # Was eine Verbindung oder Session an `engine.pool` vorbei bauen kann.
 _BAUER = {
     "create_engine", "create_async_engine", "engine_from_config",
-    "sessionmaker", "async_sessionmaker", "scoped_session",
+    "async_engine_from_config", "create_pool_from_url", "Engine",
+    "sessionmaker", "async_sessionmaker", "scoped_session", "async_scoped_session",
     "Session", "AsyncSession", "connect",
+    # private Wege am Zähler `checkedout()` vorbei (Blind- und Gegenprüfer #147)
+    "_creator", "_create_connection",
 }
+# Dazu jeder Aufruf eines Namens, der auf „Pool" endet (QueuePool, NullPool …).
 # Rohe Treiber, die eine Verbindung ohne SQLAlchemy öffnen.
-_TREIBER = {"psycopg", "psycopg2", "asyncpg", "pg8000"}
+_TREIBER = {"psycopg", "psycopg2", "psycopg_pool", "asyncpg", "pg8000"}
 
 # Die einzigen erlaubten Aufrufstellen: die eine Engine und die eine Session-Fabrik.
 _ERLAUBT = Counter({("database.py", "create_engine"): 1, ("database.py", "sessionmaker"): 1})
@@ -51,6 +65,48 @@ def _name(knoten: ast.expr) -> str | None:
     return None
 
 
+def _engine_quelle(baum: ast.AST, rel: str) -> tuple[set[str], set[str], list[tuple[str, int, str]]]:
+    """Welche Namen in dieser Quelle die EINE Engine bzw. das Modul `app.database`
+    meinen (#147 NA1): `from app.database import engine [as x]`, `from .database
+    import engine`, `import app.database as d`, `from app import database`. Ein
+    Name `engine` aus einem ANDEREN Modul ist ein Fund (Fremdprüfer #147: `from
+    fremd import engine; engine.connect()` blieb grün)."""
+    engines = {"engine"} if rel == "database.py" else set()
+    module = set()
+    funde = []
+    for knoten in ast.walk(baum):
+        if isinstance(knoten, ast.ImportFrom):
+            herkunft = knoten.module or ""
+            for a in knoten.names:
+                if a.name == "engine":
+                    if herkunft.split(".")[-1] == "database":
+                        engines.add(a.asname or "engine")
+                    else:
+                        funde.append((rel, knoten.lineno, f"engine aus {herkunft or '.'}"))
+                elif a.name == "database" and herkunft in ("app", ""):
+                    module.add(a.asname or "database")
+        elif isinstance(knoten, ast.Import):
+            for a in knoten.names:
+                if a.name.split(".")[-1] == "database" and a.asname:
+                    module.add(a.asname)
+    return engines, module, funde
+
+
+def _ist_die_engine(knoten: ast.expr, engines: set[str], module: set[str]) -> bool:
+    """`engine`, ein Alias davon, `database.engine`, `app.database.engine` —
+    auch hinter `.execution_options(...)`."""
+    if isinstance(knoten, ast.Name):
+        return knoten.id in engines
+    if isinstance(knoten, ast.Attribute) and knoten.attr == "engine":
+        wert = knoten.value
+        return (isinstance(wert, ast.Name) and wert.id in module) or (
+            isinstance(wert, ast.Attribute) and wert.attr == "database")
+    if isinstance(knoten, ast.Call) and isinstance(knoten.func, ast.Attribute) \
+            and knoten.func.attr == "execution_options":
+        return _ist_die_engine(knoten.func.value, engines, module)
+    return False
+
+
 def _scan(quelle: str, rel: str) -> list[tuple[str, int, str]]:
     """ALLE Aufrufstellen in EINER Quelle, auch die erlaubten — dieselbe Funktion
     für die App und die Selbstprobe. Was davon erlaubt ist, entscheidet `_unerlaubt`."""
@@ -62,32 +118,50 @@ def _scan(quelle: str, rel: str) -> list[tuple[str, int, str]]:
             for a in knoten.names:
                 if a.asname and a.name in _BAUER:
                     alias[a.asname] = a.name
-    funde = []
+    engines, module, funde = _engine_quelle(baum, rel)
     for knoten in ast.walk(baum):
         if isinstance(knoten, (ast.Import, ast.ImportFrom)):
-            module = [a.name for a in knoten.names] if isinstance(knoten, ast.Import) else [knoten.module or ""]
-            for m in module:
+            namen = [a.name for a in knoten.names] if isinstance(knoten, ast.Import) else [knoten.module or ""]
+            for m in namen:
                 if m.split(".")[0] in _TREIBER:
                     funde.append((rel, knoten.lineno, f"import {m}"))
+            continue
+        if isinstance(knoten, ast.Attribute):
+            # Die Fabrik umbinden, gleich in welcher Form (#147 NA1, Blind- und
+            # Gegenprüfer: kw.update, kw |=, kw = {…}, Zuweisung mit Typangabe,
+            # Tupel-Ziel blieben grün): JEDER Zugriff auf `.kw`, jedes Schreiben
+            # auf `.bind`.
+            if knoten.attr == "kw":
+                funde.append((rel, knoten.lineno, "kw"))
+            elif knoten.attr == "bind" and isinstance(knoten.ctx, ast.Store):
+                funde.append((rel, knoten.lineno, "bind-Zuweisung"))
             continue
         if not isinstance(knoten, ast.Call):
             continue
         name = _name(knoten.func)
         if isinstance(knoten.func, ast.Name):
             name = alias.get(name, name)
-        if name == "configure" and isinstance(knoten.func, ast.Attribute) and _name(knoten.func.value) == "SessionLocal":
-            # Bindet die eine Fabrik an eine andere Engine um (Gegenprüfer der Klassenlösung).
-            funde.append((rel, knoten.lineno, "SessionLocal.configure"))
+        if name in _BAUER or (name or "").endswith("Pool"):
+            if name == "connect":
+                # `.connect()` leiht aus dem Pool, wenn er auf der EINEN Engine
+                # sitzt — erlaubt; jedes andere (Treiber, fremde Engine) nicht.
+                ziel = knoten.func.value if isinstance(knoten.func, ast.Attribute) else None
+                if ziel is not None and _ist_die_engine(ziel, engines, module):
+                    continue
+            funde.append((rel, knoten.lineno, name))
             continue
-        if name not in _BAUER:
-            continue
-        if name == "connect":
-            # `engine.connect()` leiht aus dem Pool — erlaubt; jedes andere
-            # `.connect()` (Treiber, fremde Engine) nicht.
-            ziel = knoten.func.value if isinstance(knoten.func, ast.Attribute) else None
-            if ziel is not None and _name(ziel) == "engine":
+        # Eine Engine je Aufruf übergeben: `SessionLocal(bind=e)`,
+        # `configure(bind=e)`, `binds=`, `execute(…, bind_arguments=…)`;
+        # `configure(**{…})` (Gegenprüfer #147). Bei den Bauern oben zählt schon
+        # der Aufruf selbst. Erlaubt: `bind=` auf die EINE Engine
+        # (`Base.metadata.create_all(bind=engine)` in main.py).
+        for k in knoten.keywords:
+            if k.arg == "bind" and _ist_die_engine(k.value, engines, module):
                 continue
-        funde.append((rel, knoten.lineno, name))
+            if k.arg in ("bind", "binds", "bind_arguments"):
+                funde.append((rel, knoten.lineno, f"{k.arg}="))
+            elif k.arg is None and name == "configure":
+                funde.append((rel, knoten.lineno, "configure(**...)"))
     return sorted(funde, key=lambda f: f[1])
 
 
@@ -138,25 +212,70 @@ def test_die_eine_engine_und_session_fabrik():
 
 def test_waechter_schlaegt_an():
     # Selbstprobe über DIESELBEN Funktionen wie der Wächter (`_scan` + `_unerlaubt`):
-    # Der Scan muss eine zweite Engine, eine fremde Session, einen rohen Treiber und
-    # eine umbenannte Engine finden — sonst bewiese das leere Ergebnis oben nichts.
-    quelle = (
-        "import psycopg2\n"
-        "from sqlalchemy import create_engine\n"
-        "from sqlalchemy import create_engine as baue\n"
-        "from sqlalchemy.orm import Session, sessionmaker\n"
-        "e = create_engine('x')\n"
-        "s = Session(bind=e)\n"
-        "c = e.connect()\n"
-        "ok = engine.connect()\n"
-        "f = sessionmaker(bind=e)\n"
-        "zweite = baue('y')\n"
-        "SessionLocal.configure(bind=e)\n"
-    )
-    namen = [f[2] for f in _unerlaubt(_scan(quelle, "probe.py"))]
-    assert namen == ["import psycopg2", "create_engine", "Session", "connect", "sessionmaker", "create_engine",
-                     "SessionLocal.configure"], namen
-    # Dieselben Zeilen in database.py: je EINE Engine und EINE Fabrik erlaubt —
-    # die zweite (umbenannte) Engine und das Umbinden bleiben Funde.
-    namen = [f[2] for f in _unerlaubt(_scan(quelle, "database.py"))]
-    assert namen == ["import psycopg2", "Session", "connect", "create_engine", "SessionLocal.configure"], namen
+    # je Zeile eine Form; rot muss jede Form werden, die eine Verbindung oder
+    # Session an `engine.pool` vorbei baut oder die Fabrik umbindet — sonst
+    # bewiese das leere Ergebnis oben nichts (Formen aus den Panels #143 und #147).
+    rot = {
+        "import psycopg2": "import psycopg2",
+        "import psycopg_pool": "import psycopg_pool",
+        "e = create_engine('x')": "create_engine",
+        "zweite = baue('y')": "create_engine",
+        "a = async_engine_from_config({})": "async_engine_from_config",
+        "p = create_pool_from_url('z')": "create_pool_from_url",
+        "f = sessionmaker(bind=e)": "sessionmaker",
+        "s = Session(bind=e)": "Session",
+        "s = async_scoped_session(f, scopefunc=g)": "async_scoped_session",
+        "c = e.connect()": "connect",
+        "c = fremd.engine.connect()": "connect",
+        "c = fremd_engine.connect()": "connect",
+        "q = QueuePool(erzeuger)": "QueuePool",
+        "n = NullPool(erzeuger)": "NullPool",
+        "x = Engine(p, d, u)": "Engine",
+        "r = engine.pool._creator()": "_creator",
+        "r = engine.pool._create_connection()": "_create_connection",
+        "db = SessionLocal(bind=e)": "bind=",
+        "SessionLocal.configure(bind=e)": "bind=",
+        "fabrik.configure(bind=e)": "bind=",
+        "SessionLocal.configure(binds={Karte: e})": "binds=",
+        "SessionLocal.configure(**{'bind': e})": "configure(**...)",
+        "db.execute(q, bind_arguments={'bind': e})": "bind_arguments=",
+        "SessionLocal.kw['bind'] = e": "kw",
+        "SessionLocal.kw.update(bind=e)": "kw",
+        "fabrik.kw = {'bind': e}": "kw",
+        "fabrik.kw |= {'bind': e}": "kw",
+        "fabrik.kw['bind']: object = e": "kw",
+        "a, fabrik.kw['bind'] = 1, e": "kw",
+        "db.bind = e": "bind-Zuweisung",
+    }
+    for zeile, erwartet in rot.items():
+        kopf = "from sqlalchemy import create_engine as baue\nfrom fremd import nichts\n"
+        namen = [f[2] for f in _unerlaubt(_scan(kopf + zeile + "\n", "probe.py"))]
+        assert erwartet in namen, (zeile, namen)
+
+    # Ein Name `engine` aus einem fremden Modul ist schon beim Import ein Fund.
+    namen = [f[2] for f in _unerlaubt(_scan("from fremd import engine\nc = engine.connect()\n", "probe.py"))]
+    assert namen == ["engine aus fremd", "connect"], namen
+
+    # Legitime Formen der EINEN Engine bleiben grün (Gegen- und Blindprüfer #147:
+    # Alias, Modul-Zugriff und execution_options wurden fälschlich rot).
+    gruen = [
+        "from app.database import engine\nc = engine.connect()\n",
+        "from app.database import engine as db_engine\nc = db_engine.connect()\n",
+        "from ..database import engine\nc = engine.connect()\n",
+        "import app.database as database\nc = database.engine.connect()\n",
+        "from app import database\nc = database.engine.connect()\n",
+        "import app.database\nc = app.database.engine.connect()\n",
+        "from app.database import engine\nc = engine.execution_options(isolation_level='AUTOCOMMIT').connect()\n",
+        "from app.database import engine\nwith engine.begin() as conn:\n    pass\n",
+        "from app.database import SessionLocal\ndb = SessionLocal()\n",
+        "from app.database import engine\nBase.metadata.create_all(bind=engine)\n",
+    ]
+    for quelle in gruen:
+        assert _unerlaubt(_scan(quelle, "probe.py")) == [], quelle
+
+    # In database.py: je EINE Engine und EINE Fabrik erlaubt — eine zweite bleibt ein Fund.
+    db_quelle = ("from sqlalchemy import create_engine\nfrom sqlalchemy.orm import sessionmaker\n"
+                 "engine = create_engine('x')\nSessionLocal = sessionmaker(bind=engine)\n"
+                 "c = engine.connect()\nzweite = create_engine('y')\n")
+    namen = [f[2] for f in _unerlaubt(_scan(db_quelle, "database.py"))]
+    assert namen == ["create_engine"], namen

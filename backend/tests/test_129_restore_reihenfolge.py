@@ -1222,3 +1222,92 @@ def test_verbindungsabbruch_bleibt_ein_fehler_des_servers(client, stand, monkeyp
     monkeypatch.setattr(data, "_restore_tables", abbruch)
     with pytest.raises(OperationalError):
         _restore(client, stand["zip_a"])
+
+
+# ── #147: Reste aus #143 ──
+
+
+def test_deadlock_beim_commit_nach_dem_tausch_gibt_503_und_bilder_zurueck(client, stand, monkeypatch):
+    # #147 (Blindprüfer #143, Sonde): Der SQLSTATE kommt erst beim COMMIT — der
+    # Bildtausch ist da schon gelaufen. Die Antwort sagt „nichts geändert“; das
+    # stimmt nur, wenn der Fehlerzweig die Bilder zurücktauscht und die Datenbank
+    # zurückrollt. Vorher war nur der Fall vor dem Commit getestet.
+    import psycopg2
+
+    from app.database import engine
+
+    class _DeadlockBeimCommit(psycopg2.OperationalError):
+        # Treiberfehler mit SQLSTATE: die Klasse überdeckt das schreibgeschützte
+        # Attribut des Treibers, SQLAlchemy verpackt ihn als OperationalError.
+        pgcode = "40P01"
+
+    original = engine.dialect.do_commit
+    gescheitert = []
+
+    def commit_scheitert(dbapi_connection):
+        if not gescheitert:
+            gescheitert.append(1)
+            raise _DeadlockBeimCommit("simuliert: Deadlock beim Commit")
+        return original(dbapi_connection)
+
+    vorher = _bildordner_liste()
+    monkeypatch.setattr(engine.dialect, "do_commit", commit_scheitert)
+    try:
+        r = _restore(client, stand["zip_a"])
+    finally:
+        # Nur diesen Patch zurücknehmen — monkeypatch.undo() nähme auch den
+        # autouse-Netzschutz aus conftest.py zurück.
+        monkeypatch.setattr(engine.dialect, "do_commit", original)
+    assert gescheitert, "Commit-Simulation griff nicht"
+    assert issubclass(_DeadlockBeimCommit, psycopg2.OperationalError) and _DeadlockBeimCommit("x").pgcode == "40P01"
+    assert r.status_code == 503, r.text
+    assert "nichts geändert" in r.json()["detail"], r.text
+    assert _bildordner_liste() == vorher
+    _stand_b_unveraendert(client, stand["karte_b"])
+
+
+import app.api.v1.data as _data_modul  # noqa: E402
+
+_ECHTER_ZAEHLER = _data_modul.hintergrundlaeufe_aktiv
+
+
+def test_409_log_nennt_den_stand_der_entscheidung(client, stand, monkeypatch, caplog):
+    # #147: Das Log der 409-Ablehnung hatte keinen Test und las die Zähler ein
+    # zweites Mal. Jetzt zeigt es genau die Werte, nach denen entschieden wurde.
+    # Der Zähler liefert beim ERSTEN Lesen 2, danach 0 — ein zweites Lesen fürs
+    # Log fiele also auf (Blindprüfer #147: mit festem Wert blieb es grün).
+    import app.api.v1.data as data
+
+    lesungen = iter([2])
+    monkeypatch.setattr(data, "hintergrundlaeufe_aktiv", lambda: next(lesungen, 0))
+    try:
+        with caplog.at_level("WARNING"):
+            r = _restore(client, stand["zip_a"])
+    finally:
+        monkeypatch.setattr(data, "hintergrundlaeufe_aktiv", _ECHTER_ZAEHLER)
+    assert r.status_code == 409, r.text
+    zeilen = [z.getMessage() for z in caplog.records if "Restore abgelehnt (409)" in z.getMessage()]
+    assert len(zeilen) == 1, caplog.text
+    assert "Hintergrundläufe=2" in zeilen[0] and "ausgeliehene Verbindungen=0" in zeilen[0], zeilen[0]
+    _stand_b_unveraendert(client, stand["karte_b"])
+
+
+def test_run_with_session_zaehler_sinkt_auch_wenn_sessionlocal_wirft(monkeypatch):
+    # #147: Der Zähler stieg vor `SessionLocal()` und außerhalb des try — wirft
+    # der Konstruktor, blieb er hängen, und jeder weitere Restore lehnte mit 409 ab.
+    import asyncio
+
+    import app.database as database
+
+    def kaputte_fabrik():
+        raise RuntimeError("Konstruktor simuliert")
+
+    monkeypatch.setattr(database, "SessionLocal", kaputte_fabrik)
+
+    async def lauf(db):
+        return "nie"
+
+    vorher = database.hintergrundlaeufe_aktiv()
+    with pytest.raises(RuntimeError, match="Konstruktor simuliert"):
+        asyncio.run(database.run_with_session(lauf))
+    assert database.hintergrundlaeufe_aktiv() == vorher
