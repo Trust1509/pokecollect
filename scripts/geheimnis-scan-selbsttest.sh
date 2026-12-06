@@ -35,8 +35,8 @@ GIT_CONFIG_GLOBAL=/dev/null
 GIT_CONFIG_NOSYSTEM=1
 export GIT_CONFIG_GLOBAL GIT_CONFIG_NOSYSTEM
 
-MINDEST=196
-MINDEST_FAELLE=45
+MINDEST=235
+MINDEST_FAELLE=52
 
 HIER=$(cd "$(dirname "$0")/.." && pwd)
 QUELLE=${1:-$HIER}
@@ -426,7 +426,7 @@ neues_repo "$W/h34"
 git -C "$W/h34" commit -q --allow-empty -m leer
 B34=$(git -C "$W/h34" hash-object -w "$W/blob.txt")
 git -C "$W/h34" tag blobtag "$B34"
-historie_pruefe "34 Historie, Tag auf Blob" "$W/h34" 2 "Werkzeugfehler.*Tag"
+historie_pruefe "34 Historie, Tag auf Blob" "$W/h34" 2 "Werkzeugfehler.*blobtag zeigt auf ein blob"
 
 fall
 # 35 .gitattributes und gitleaks:allow in der Historie
@@ -531,6 +531,126 @@ historie_pruefe "43 Historie, ausgenommene Dateinamen" "$W/h43" 1 "Regel generic
 for f in bild.svg doku.pdf web/package-lock.json notiz-gitleaks.toml; do
   grep -q "Datei $f\$" "$W/aus.txt" && ok || rot "43: kein Fund in $f"
 done
+
+# Pfade in git-Konfigurationswerten in der Form, die git selbst sieht: Unter Git
+# Bash schreibt die Shell /tmp/… nur in Argumenten um, nicht im Schlüssel
+# `url.<…>.insteadOf` — ohne cygpath passten Schlüssel und Wert nicht
+# zusammen. Unter Linux (CI) gibt es kein cygpath; dort ist $W schon richtig.
+WM=$(cygpath -m "$W" 2>/dev/null) || WM=$W
+
+fall
+# 44 pushInsteadOf und insteadOf verkettet: git pusht an ziel44, ls-remote auf
+#    dieselbe URL fragte über die insteadOf-Regel spiegel44, das den Commit
+#    kennt — er wäre ausgeschlossen worden (Blindprüfer #115, Nacharbeit 2,
+#    Fund A; #148)
+for r in hol44 ziel44 spiegel44; do git init -q --bare "$WM/$r.git" || rot "44: Vorbereitung scheiterte ($r)"; done
+git checkout -q -b privat44
+commit_mit privat44.env "deploy_token = \"$S_EIGEN\""
+git push -q --no-verify "$WM/spiegel44.git" privat44 || rot "44: Vorbereitung scheiterte (spiegel44)"
+git remote add drei "$WM/hol44.git" || rot "44: Vorbereitung scheiterte (remote)"
+git config "url.$WM/ziel44.git.pushInsteadOf" "$WM/hol44.git"
+git config "url.$WM/spiegel44.git.insteadOf" "$WM/ziel44.git"
+[ "$(git ls-remote --get-url "$WM/ziel44.git")" = "$WM/spiegel44.git" ] && ok || rot "44: insteadOf-Regel greift nicht (Probe prüft nichts)"
+git push drei privat44 > "$W/aus.txt" 2>&1
+rc=$?
+[ "$rc" -ne 0 ] && ok || rot "44 Umlenkung: Push gelang (erwartet: abgelehnt)"
+git --git-dir="$WM/ziel44.git" rev-parse -q --verify refs/heads/privat44 > /dev/null && rot "44 Umlenkung: Zweig kam am Ziel an" || ok
+grep -q "Regel generic-api-key" "$W/aus.txt" && ok || { rot "44 Umlenkung: Meldung fehlt"; sed 's/^/    | /' "$W/aus.txt"; }
+grep -q "lenkt die Abfrage des Ziels um" "$W/aus.txt" && ok || rot "44 Umlenkung: Hinweis auf die Umlenkung fehlt"
+grep -qF -- "$S_EIGEN" "$W/aus.txt" && rot "44 Umlenkung: geheimer Wert steht in der Ausgabe" || ok
+git config --unset "url.$WM/ziel44.git.pushInsteadOf"
+git config --unset "url.$WM/spiegel44.git.insteadOf"
+git remote remove drei
+git checkout -q main && git branch -q -D privat44
+# ohne Umlenkung: der gewöhnliche Weg über ls-remote, kein Hinweis
+commit_mit datei.txt "sauber 44"
+pruefe_an "44 ohne Umlenkung" main "$(git rev-parse HEAD)" -- origin main
+grep -q "lenkt die Abfrage" "$W/aus.txt" && rot "44 ohne Umlenkung: Hinweis erscheint grundlos" || ok
+
+fall
+# 45 Die Konfiguration des Nutzers ändert den Patch nicht: log.showRoot=false
+#    unterdrückte den Diff des Wurzel-Commits eines verwaisten Zweigs,
+#    diff.noprefix verschob den Dateinamen in der Meldung (Blindprüfer #115,
+#    Nacharbeit 2, Fund B; #148)
+git config log.showRoot false
+git config diff.noprefix true
+git config diff.mnemonicPrefix true
+git config diff.relative true
+git checkout -q --orphan wurzel45
+printf 'deploy_token = "%s"\n' "$S_EIGEN" > geheim45.env
+git add -A && git commit -q -m "Wurzel 45" || rot "45: Vorbereitung scheiterte"
+pruefe_ab "45 Wurzel-Commit, Nutzer-Konfiguration" wurzel45 "Datei geheim45\\.env\$" "$S_EIGEN" -- origin wurzel45
+for k in log.showRoot diff.noprefix diff.mnemonicPrefix diff.relative; do git config --unset "$k"; done
+git checkout -q -f main && git branch -q -D wurzel45 && rm -f geheim45.env
+
+fall
+# 46 Historie: Refs außerhalb von refs/heads und refs/tags (die CI holt refs/*;
+#    #148) — ein annotierter Tag unter einem anderen Namen bringt seine
+#    Nachricht mit, eine Notiz wird gescannt (das galt schon vor #148 über
+#    --all; der Fall hält es fest), ein Ref auf einen Blob wird
+#    abgelehnt
+neues_repo "$W/h46a"
+( cd "$W/h46a" && git commit -q --allow-empty -m leer &&
+  git tag -a tmp46 -m "Zugang: deploy_token = \"$S_EIGEN\"" &&
+  git update-ref refs/probe/t46 "$(git rev-parse tmp46)" && git tag -d tmp46 > /dev/null ) || rot "46a: Vorbereitung scheiterte"
+historie_pruefe "46a Historie, Tag unter refs/probe" "$W/h46a" 1 "Datei \\(Tag-Nachricht\\)"
+neues_repo "$W/h46b"
+( cd "$W/h46b" && git commit -q --allow-empty -m leer &&
+  git notes add -m "Zugang: deploy_token = \"$S_EIGEN\"" HEAD ) || rot "46b: Vorbereitung scheiterte"
+historie_pruefe "46b Historie, Notiz" "$W/h46b" 1 "Regel generic-api-key"
+neues_repo "$W/h46c"
+( cd "$W/h46c" && git commit -q --allow-empty -m leer &&
+  git update-ref refs/probe/b46 "$(git hash-object -w "$W/blob.txt")" ) || rot "46c: Vorbereitung scheiterte"
+historie_pruefe "46c Historie, Ref auf Blob" "$W/h46c" 2 "Werkzeugfehler.*refs/probe/b46 zeigt auf ein blob"
+
+fall
+# 47 i18n.logOutputEncoding=UTF-16: git kodierte die Marken um, alle
+#    Commit-Nachrichten fielen aus dem Patch, und ein Geheimnis nur in der
+#    Nachricht ging hinaus (Blind- und Gegenprüfer #148, gemessen)
+git config i18n.logOutputEncoding UTF-16
+git commit -q --allow-empty -m "Zugang: deploy_token = \"$S_EIGEN\""
+pruefe_ab "47 Kodierung UTF-16" main "Datei \\(Commit-Nachricht\\)" "$S_EIGEN" -- origin main
+git config --unset i18n.logOutputEncoding
+git reset -q --hard HEAD~1
+
+fall
+# 48 diff.relative und Aufruf aus einem Unterordner: ohne --no-relative zeigte
+#    git log nur Änderungen unter dem Unterordner (Blind- und Gegenprüfer #148:
+#    Fall 45 läuft in der Wurzel und sah das nicht)
+git config diff.relative true
+mkdir -p unter48
+commit_mit geheim48.env "deploy_token = \"$S_EIGEN\""
+( cd unter48 && sh ../scripts/geheimnis-scan.sh bereich -1 HEAD ) > "$W/aus.txt" 2>&1
+rc=$?
+[ "$rc" -eq 1 ] && ok || { rot "48 Unterordner: Exit $rc statt 1"; sed 's/^/    | /' "$W/aus.txt"; }
+grep -q "Datei geheim48\\.env\$" "$W/aus.txt" && ok || rot "48 Unterordner: Fund in geheim48.env fehlt"
+grep -qF -- "$S_EIGEN" "$W/aus.txt" && rot "48 Unterordner: geheimer Wert steht in der Ausgabe" || ok
+git config --unset diff.relative
+git reset -q --hard HEAD~1 && rm -rf unter48
+
+fall
+# 49 Push an eine file://-URL gelingt (Gegenprüfer #148: MSYS_NO_PATHCONV vor
+#    `git ls-remote` brach unter Git Bash jeden Push an file:///C:/…)
+#    — ein sauberer Commit auf einem Stand, den das Ziel schon hat (die
+#    Historie von main trägt absichtlich das Geheimnis aus Fall 8)
+git init -q --bare "$WM/datei49.git" || rot "49: Vorbereitung scheiterte"
+case $WM in /*) U49="file://$WM/datei49.git" ;; *) U49="file:///$WM/datei49.git" ;; esac
+git push -q --no-verify "$U49" main || rot "49: Vorbereitung scheiterte (Stand ablegen)"
+commit_mit datei.txt "sauber 49"
+git push "$U49" main > "$W/aus.txt" 2>&1
+rc=$?
+[ "$rc" -eq 0 ] && ok || { rot "49 file-URL: Push abgelehnt (Exit $rc)"; sed 's/^/    | /' "$W/aus.txt"; }
+[ "$(git --git-dir="$WM/datei49.git" rev-parse -q --verify refs/heads/main)" = "$(git rev-parse HEAD)" ] && ok || rot "49 file-URL: main kam nicht an"
+
+fall
+# 50 Historie: Ein innerer Tag, der auch selbst unter einem Ref steht, wird
+#    einmal gelesen und einmal gemeldet (Gegenprüfer #148: zweimal)
+neues_repo "$W/h50"
+( cd "$W/h50" && git commit -q --allow-empty -m leer &&
+  git tag -a innen50 -m "Zugang: deploy_token = \"$S_EIGEN\"" &&
+  git tag -a aussen50 -m aussen innen50 2> /dev/null ) || rot "50: Vorbereitung scheiterte"
+historie_pruefe "50 Historie, innerer Tag doppelt erreichbar" "$W/h50" 1 "Datei \\(Tag-Nachricht\\)"
+[ "$(grep -c "Datei (Tag-Nachricht)" "$W/aus.txt")" -eq 1 ] && ok || rot "50: Tag-Nachricht nicht genau einmal gemeldet ($(grep -c "Datei (Tag-Nachricht)" "$W/aus.txt"))"
 
 if [ "$PRUEF" -lt "$MINDEST" ]; then
   echo "ROT: nur $PRUEF Prüfungen ausgeführt, mindestens $MINDEST verlangt"

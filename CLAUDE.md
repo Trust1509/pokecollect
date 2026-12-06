@@ -330,7 +330,7 @@ muss, ist deshalb Standard, nicht Option. Konkret:
      bcrypt-Hashes; Ausnahmen nur als exakter Wert mit Grund), aufgerufen nur
      über `scripts/geheimnis-scan.sh` — vor dem Push über die ausgehenden
      Commits (`.githooks/pre-push`, umgehbar mit `--no-verify`) und in jedem
-     CI-Lauf über die ganze Historie samt Pull-Refs (Job „Geheimnisse“ in
+     CI-Lauf über die ganze Historie aller Refs des Servers, samt Pull-Refs (Job „Geheimnisse“ in
      `ci.yml`). Meldet einer der beiden einen Fund: wie bei Push Protection
      nicht umgehen, Wert aus der Änderung nehmen, Owner melden. Hintergrund: Die Vorlage führt seit v1.15.0 „Plattform UND
      eigener Scanner" — der Plattform-Scan kennt nur die Muster seiner

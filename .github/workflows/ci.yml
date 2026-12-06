@@ -30,6 +30,11 @@ on:
     # einer künftigen Wissensbasis Produkt-Content werden — Leitplanke 3).
     # Mischcommits (Doku + Code) triggern weiter, da paths-ignore nur greift,
     # wenn AUSSCHLIESSLICH ignorierte Pfade geändert wurden.
+    # Seit #115 liest der Job „Geheimnisse“ auch Doku — ein reiner Doku-Push
+    # löst ihn trotzdem nicht aus (Fremdprüfer #148). Das ist hingenommen:
+    # Jeder Lauf scannt die GANZE Historie aller Refs, also findet der nächste
+    # (spätestens der workflow_dispatch nach der nächsten Landung) auch, was
+    # ein Doku-Push, ein anderer Zweig oder ein Tag mitgebracht hat.
     paths-ignore:
       - '*.md'
       - '.github/**/*.md'
@@ -130,10 +135,13 @@ jobs:
   # dieser Job bei jedem Lauf die GANZE Historie aller Refs — also auch jeden
   # Commit, der den Überspring-Marker trug. Gleiches Skript, gleiches Abbild,
   # gleiche Konfiguration wie der Hook; die Werte erscheinen geschwärzt.
-  # Pull-Refs dazu (Muster aus dem Nachbarprojekt): Ein Geheimnis in einem nie
-  # gemergten Pull-Request liegt nur unter refs/pull/*. Ein Fund dort lässt
-  # sich nicht löschen — dann Wert widerrufen, Owner melden, und erst danach
-  # den Wert mit Grund in die Allowlist.
+  # ALLE Refs des Servers dazu, nicht nur Zweige und Tags (#148): Ein Geheimnis
+  # in einem nie gemergten Pull-Request liegt nur unter refs/pull/*, und wer
+  # mit --no-verify Notizen oder eigene Refs pusht, legt sie unter refs/notes/*
+  # oder einen anderen Namen. Ein Fund unter refs/pull lässt sich nicht
+  # löschen — dann Wert widerrufen, Owner melden, und erst danach den Wert mit
+  # Grund in die Allowlist. Was dieser Block enthalten darf, prüft
+  # scripts/ci-geheimnisse-pruefen.sh (nur bekannte Schlüssel und Befehle).
   geheimnisse:
     name: Geheimnisse (gitleaks, ganze Historie)
     runs-on: ubuntu-latest
@@ -143,8 +151,8 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false   # der Job schreibt nichts zurück
-      - name: Pull-Request-Refs holen
-        run: git fetch --no-tags "https://github.com/${GITHUB_REPOSITORY}.git" '+refs/pull/*/head:refs/remotes/origin/pull/*'
+      - name: Alle Refs des Servers holen
+        run: git fetch --no-tags "https://github.com/${GITHUB_REPOSITORY}.git" '+refs/*:refs/remotes/alle/*'
       - name: Historie scannen
         run: sh scripts/geheimnis-scan.sh historie "$GITHUB_WORKSPACE"
 

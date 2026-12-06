@@ -9,7 +9,9 @@
 # Argument übergibt — nicht auf den Remote-Namen: Mit remote.<n>.pushurl oder
 # pushInsteadOf fragte der Name das Fetch-Remote, und ein Commit, den nur
 # dieses kannte, ging ungeprüft an das Push-Remote; Blindprüfer #115,
-# Nacharbeit 1, gemessen). Nicht die lokalen Tracking-Refs: Ein
+# Nacharbeit 1, gemessen; lenkt eine insteadOf-Regel diese Abfrage auf ein
+# anderes Repo, merkt der Hook das und schließt weniger aus, siehe unten).
+# Nicht die lokalen Tracking-Refs: Ein
 # veralteter origin/<zweig> nach einer Löschung auf dem Server hätte einen
 # Geheimnis-Commit verdeckt (Blind- und Gegenprüfer #115, gemessen). Ein Ref
 # des Remotes, dessen Commit hier unbekannt ist, verdeckt nichts — dann wird
@@ -42,13 +44,38 @@ trap 'rm -rf "$T"' EXIT INT TERM
 # Standardeingabe nicht verbrauchen.
 cat > "$T/refs.txt" || { echo "pre-push: Ref-Liste nicht lesbar — Push abgelehnt."; exit 1; }
 
+# Fragt ls-remote wirklich das Ziel? git übergibt die URL NACH pushurl und
+# pushInsteadOf; ls-remote wendet darauf noch einmal url.<x>.insteadOf an. Lenkt
+# eine solche Regel die URL um, fragte ls-remote ein drittes Repo, und ein
+# Commit, den nur dieses kennt, ginge ungeprüft hinaus (Blindprüfer #115,
+# Nacharbeit 2, gemessen; #148). `ls-remote --get-url` zeigt genau die URL, die
+# ls-remote benutzen würde. Weicht sie ab, gelten nur die entfernten Stände aus
+# der Ref-Liste — die meldet git aus der Verbindung zum echten Ziel. Dann wird
+# mehr geprüft (bei einem neuen Zweig alles, was vom gepushten Stand aus
+# erreichbar ist), nie weniger. Preis: Liegt auf dem Ziel schon ein Geheimnis
+# in einem Commit, den der gepushte Stand erreicht, lehnt der Hook in diesem
+# Fall auch einen sauberen Push ab (Fremdprüfer #148) — dann ist ohnehin die CI
+# rot, und der Fund gehört gemeldet. MSYS_NO_PATHCONV nur hier, beim Vergleich:
+# Git Bash schriebe einen Pfad wie /c/… beim Aufruf von git um, und der
+# Vergleich schlüge grundlos an. NICHT beim ls-remote selbst: Dort brach es
+# unter Git Bash jeden Push an file:///C:/… (Gegenprüfer #148, gemessen); der
+# Aufruf bleibt wie vor #148.
+ECHT=$(MSYS_NO_PATHCONV=1 git ls-remote --get-url "$ZIEL" < /dev/null) \
+  || { echo "pre-push: git ls-remote --get-url ($REMOTE) scheiterte — Push abgelehnt."; exit 1; }
+
 # Was das Ziel jetzt hat, soweit der Commit hier bekannt ist → ^<sha>, eine
 # Zeile je Ref. Ein Aufruf von cat-file für alle Refs, nicht einer je Ref
 # (rund 27 ms je Ref und Push; Blindprüfer #115, Nacharbeit 1).
-git ls-remote "$ZIEL" > "$T/remote.txt" < /dev/null \
-  || { echo "pre-push: git ls-remote ($REMOTE) scheiterte — Push abgelehnt."; exit 1; }
-awk '{ print $1 "^{commit}" }' "$T/remote.txt" > "$T/frage.txt" \
-  || { echo "pre-push: awk scheiterte — Push abgelehnt."; exit 1; }
+if [ "$ECHT" = "$ZIEL" ]; then
+  git ls-remote "$ZIEL" > "$T/remote.txt" < /dev/null \
+    || { echo "pre-push: git ls-remote ($REMOTE) scheiterte — Push abgelehnt."; exit 1; }
+  awk '{ print $1 "^{commit}" }' "$T/remote.txt" > "$T/frage.txt" \
+    || { echo "pre-push: awk scheiterte — Push abgelehnt."; exit 1; }
+else
+  echo "pre-push: url.<…>.insteadOf lenkt die Abfrage des Ziels um — ausgeschlossen wird nur, was das Ziel für die gepushten Refs meldet."
+  awk '$4 ~ /[^0]/ { print $4 "^{commit}" }' "$T/refs.txt" > "$T/frage.txt" \
+    || { echo "pre-push: awk scheiterte — Push abgelehnt."; exit 1; }
+fi
 git cat-file --batch-check='%(objecttype) %(objectname)' < "$T/frage.txt" > "$T/antwort.txt" \
   || { echo "pre-push: git cat-file scheiterte — Push abgelehnt."; exit 1; }
 awk '$1 == "commit" { print "^" $2 }' "$T/antwort.txt" > "$T/aus.txt" \

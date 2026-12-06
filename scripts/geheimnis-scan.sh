@@ -102,10 +102,21 @@ NACHRICHT_AWK='
 # hinzugefügte Zeilen. -U0: nur geänderte Zeilen; --no-ext-diff/--no-textconv:
 # kein fremdes Diff-Programm. Exit-Code von git NICHT durch eine Pipe
 # (lehren.md). Entfernte Zeilen und Kontext fallen weg.
+#
+# Die Ausgabe darf nicht von der Konfiguration des Nutzers abhängen (#148,
+# Blindprüfer #115, Nacharbeit 2, gemessen): log.showRoot=false unterdrückte den
+# Diff des Wurzel-Commits — beim ersten Push einer neuen Historie oder eines
+# verwaisten Zweigs blieben dessen Zeilen ungeprüft; diff.noprefix bzw.
+# diff.mnemonicPrefix verschöben den Dateinamen in der Fundmeldung;
+# diff.relative beschränkte den Diff auf das aktuelle Unterverzeichnis;
+# i18n.logOutputEncoding=UTF-16 kodierte die Marken um, und alle
+# Commit-Nachrichten fielen aus dem Patch (Gegenprüfer #148, gemessen) — daher
+# --encoding=UTF-8.
 patch_bauen() {
   ziel=$1; shift
-  git -c core.quotePath=false log -p --diff-merges=first-parent --text -U0 --no-color \
-      --no-ext-diff --no-textconv --format="$MARKE %H%n%B%n$MARKE ENDE" "$@" > "$T/log.txt" \
+  git -c core.quotePath=false -c log.showRoot=true log -p --diff-merges=first-parent --text -U0 --no-color \
+      --no-ext-diff --no-textconv --no-relative --src-prefix=a/ --dst-prefix=b/ --encoding=UTF-8 \
+      --format="$MARKE %H%n%B%n$MARKE ENDE" "$@" > "$T/log.txt" \
     || fehler "git log scheiterte"
   awk -v m="$MARKE" -v art="Commit-Nachricht" "$NACHRICHT_AWK"'
     /^\+\+\+ / { print; next }
@@ -117,9 +128,16 @@ patch_bauen() {
 # einem Commit, kann `git log` das Ziel nicht zeigen: ablehnen statt still
 # durchlassen (Gegenprüfer #115: Tag auf einen Blob; Blindprüfer #115,
 # Nacharbeit 1: die Nachricht eines inneren Tags blieb ungeprüft).
+#
+# Jedes Tag-Objekt wird je Lauf nur einmal gelesen ($T/tags-gelesen.txt): Ein
+# innerer Tag, der selbst unter einem Ref steht, erschien sonst zweimal in der
+# Fundliste und in der Zählung (Gegenprüfer #148). Rückgabe 0 = neu gelesen,
+# 3 = schon bekannt (die Kette dahinter auch).
 tag_kette() {
   ziel=$1 obj=$2
+  grep -qx "$obj" "$T/tags-gelesen.txt" 2>/dev/null < /dev/null && return 3
   while :; do
+    echo "$obj" >> "$T/tags-gelesen.txt" || fehler "Tag-Liste nicht schreibbar"
     { echo "$MARKE $obj"; git cat-file tag "$obj" || fehler "git cat-file tag $obj"; echo "$MARKE ENDE"; } > "$T/tag.txt" < /dev/null
     awk -v m="$MARKE" -v art="Tag-Nachricht" "$NACHRICHT_AWK" "$T/tag.txt" >> "$ziel" || fehler "awk (Tag)"
     # Zeile 1 ist die Marke, Zeile 2 der Kopf `object <sha>` des Tags.
@@ -127,7 +145,7 @@ tag_kette() {
     [ -n "$obj" ] || fehler "Tag ohne Zielobjekt"
     typ=$(git cat-file -t "$obj" < /dev/null) || fehler "Ziel $obj eines Tags lässt sich nicht lesen"
     case $typ in
-      tag) ;;
+      tag) grep -qx "$obj" "$T/tags-gelesen.txt" < /dev/null && return 0 ;;   # Rest der Kette schon gelesen
       commit) return 0 ;;
       *) fehler "Tag zeigt auf ein $typ ($obj), nicht auf einen Commit — wird nicht geprüft, also abgelehnt" ;;
     esac
@@ -214,22 +232,27 @@ case "$MODUS" in
     git rev-parse --git-dir > /dev/null 2>&1 < /dev/null || fehler "$WURZEL ist kein git-Repo"
     KONF="$WURZEL/.gitleaks.toml"
     konfiguration_pruefen "$KONF"
-    # --all: alle Refs, in der CI auch die geholten Pull-Request-Refs.
+    # --all: alle Refs, in der CI alles, was der Server führt (der Job holt
+    # refs/* — auch Pull-Request-Refs und Notizen).
     patch_bauen "$T/patch.txt" --all < /dev/null
     commits=$(grep -c '^commit ' "$T/patch.txt")
-    # Tags: ein leichter Tag auf einen Commit ist über --all schon drin; ein
-    # annotierter bringt seine Nachricht (und die innerer Tags) mit; alles
-    # andere sieht `git log` nicht — ablehnen statt übergehen.
-    git for-each-ref refs/tags --format='%(objecttype) %(objectname) %(refname)' > "$T/tags.txt" < /dev/null \
+    # Refs, die auf etwas anderes als einen Commit zeigen — unter JEDEM Namen,
+    # nicht nur refs/tags: In der CI liegen die geholten Tags zusätzlich unter
+    # refs/remotes/alle/tags, und ein annotierter Tag kann unter jedem Ref
+    # hängen (#148). Ein annotierter Tag bringt seine Nachricht (und die
+    # innerer Tags) mit, je Tag-Objekt einmal; alles andere sieht `git log`
+    # nicht — ablehnen statt übergehen.
+    git for-each-ref --format='%(objecttype) %(objectname) %(refname)' > "$T/refs.txt" < /dev/null \
       || fehler "git for-each-ref scheiterte"
-    tags=0
+    awk '$1 != "commit" && !gesehen[$2]++' "$T/refs.txt" > "$T/tags.txt" || fehler "awk (Refs)"
     while read -r typ sha name; do
       case $typ in
-        commit) ;;
-        tag) tag_kette "$T/patch.txt" "$sha"; tags=$((tags + 1)) ;;
-        *) fehler "Tag $name zeigt auf ein $typ, nicht auf einen Commit — wird nicht geprüft, also abgelehnt" ;;
+        tag) tag_kette "$T/patch.txt" "$sha" ;;
+        *) fehler "Ref $name zeigt auf ein $typ, nicht auf einen Commit — wird nicht geprüft, also abgelehnt" ;;
       esac
     done < "$T/tags.txt"
+    # gezählt werden gelesene Tag-Objekte, auch innere, jedes einmal
+    tags=$(grep -c "" "$T/tags-gelesen.txt" 2>/dev/null) || tags=0
     if ! zu_pruefen "$T/patch.txt"; then
       echo "Geheimnis-Scan: Historie ohne hinzugefügte Zeilen — nichts zu prüfen."; exit 0
     fi
