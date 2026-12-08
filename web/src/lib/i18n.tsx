@@ -540,7 +540,7 @@ const DE = {
     ? `${n} bild-fähige Modelle von OpenRouter — tippen oder auswählen`
     : "Vorschläge — oder eigenes Modell frei eintippen",
   settings_gemini_daily_limit: "Tägliches Limit (Anfragen)",
-  settings_gemini_daily_limit_hint: "Aus deinem Google-AI-Plan. 0 = nicht anzeigen. Wird nur zur Anzeige des Verbrauchs genutzt.",
+  settings_gemini_daily_limit_hint: "Aus deinem Google-AI-Plan. Ist es für heute (UTC) erreicht, liest die App Fotos mit der lokalen OCR statt mit Gemini. 0 = kein Limit; die Verbrauchsanzeige nutzt dann das Free-Tier-Limit des Modells.",
   settings_save_scan: "Scan-Einstellungen speichern",
   settings_gemini_usage: (model: string) => `Gemini-Nutzung & Free-Tier (${model})`,
   settings_usage_today: "Heute (Anfragen/Tag)",
@@ -1124,7 +1124,7 @@ const EN: typeof DE = {
     ? `${n} image-capable models from OpenRouter — type or pick`
     : "Suggestions — or type your own model",
   settings_gemini_daily_limit: "Daily limit (requests)",
-  settings_gemini_daily_limit_hint: "From your Google AI plan. 0 = do not show. Only used to display usage.",
+  settings_gemini_daily_limit_hint: "From your Google AI plan. Once it is reached for today (UTC), the app reads photos with local OCR instead of Gemini. 0 = no limit; the usage display then uses the model's free-tier limit.",
   settings_save_scan: "Save scan settings",
   settings_gemini_usage: (model: string) => `Gemini usage & free tier (${model})`,
   settings_usage_today: "Today (requests/day)",
