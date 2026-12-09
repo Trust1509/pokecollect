@@ -355,6 +355,27 @@ muss, ist deshalb Standard, nicht Option. Konkret:
   geprüft (bei uns am 04.09. geschehen; die eine übersehene Zeile ist oben
   berichtigt).
 
+- **Fremder Code läuft nur abgeschottet** (#152, Owner 08.12.2026; Vorlage
+  #125, Teil 2). Ein fremder Beitrag (externer PR, zugelieferter Zweig) wird
+  nie über `scripts/gates.sh`, `scripts/smoke.sh` oder eigene Proben auf dem
+  Host ausgeführt — `gates.sh` stammt aus dem geprüften Baum und ruft Skripte
+  direkt auf dem Host auf. Den fremden Stand nur holen
+  (`git fetch origin pull/<n>/head:refs/fremd/<n>`), nie auschecken, und aus
+  der EIGENEN Arbeitskopie prüfen: `sh scripts/fremd-pruefen.sh gates <sha>`
+  (Tests im Namensraum der Test-DB, Gate 0 und Web ohne Netz) und für die
+  Tür-Probe `… stapel <sha> pokecollect-fremd-<n>`. Das
+  Skript liest den Baum vor dem Auspacken (keine Symlinks, Submodule, fremde
+  `.gitattributes`, `node_modules`), bricht ab, wenn Bau- oder
+  Abhängigkeitsdateien von der eigenen Kopie abweichen (dann lesen, Owner
+  fragen), und misst das Netz (nirgends ein Docker-Netz: nur `lo`, kein
+  Gateway; der Stapel wird erst nach bestandener Messung übergeben, sonst
+  abgebaut); das Heimnetz-Ziel `FREMD_PROBE_LAN` steht bewusst nicht im Repo
+  und erscheint maskiert. **Das Skript schottet ab, es urteilt nicht:** Jede
+  Prüfung läuft im Prozess des fremden Codes, und der kann ihr Ergebnis
+  fälschen (`conftest.py`, aber auch App-Code per `atexit` — gemessen).
+  Rot ist belastbar; ein Grün zählt erst, wenn der GANZE Diff gelesen ist
+  (das Skript listet alle geänderten Dateien), und Gate P läuft dort nicht.
+  Ausführende Sonden zu fremdem Code laufen nur in diesen Netz-Namensräumen.
 - **Auth-Zwang (Issue #1, ADR-0003):** Alle Fach-Router erzwingen ein JWT
   (`require_auth` via `include_router`-dependencies); auth-frei sind nur
   `/auth/login`, `/health`, der `/images`-Mount und der Bild-Spiegel

@@ -1166,7 +1166,9 @@ Kopfhinweis. Hier steht, was nur für dieses Repo gilt.
 `.githooks/commit-msg` samt `scripts/commit-msg-selbsttest.sh`,
 `.githooks/pre-push` samt `scripts/geheimnis-scan.sh`, `scripts/geheimnis-scan-selbsttest.sh`, `scripts/ci-geheimnisse-pruefen.sh` und `.gitleaks.toml` (#115: eine Ausnahme dort lässt ein Geheimnis durch; eine `.gitleaksignore` liest der Scan bewusst nicht — taucht eine auf, ist das ein Fund),
 `scripts/gate-p-erfolgszeilen.sh` samt Selbstprobe und `scripts/ci-gate-p-pruefen.sh` (fällt das Urteil im CI-Job „Prozess (Gate P)"),
-`.github/dependabot.yml` und jeder Workflow unter `.github/workflows/`. Zu Bedingung 1 der Kopftext-Ausnahme: Meldet
+`.github/dependabot.yml` und jeder Workflow unter `.github/workflows/`,
+`docker-compose.fremd.yml` (#152: hält den Stapel für fremden Code vom Netz fern;
+Skript und Netzprobe fallen unter `scripts/*`). Zu Bedingung 1 der Kopftext-Ausnahme: Meldet
 `ast-gleich.py` bei Exit 0 eine **ACHTUNG-Zeile** — geänderte Shebang- oder
 Kodierungs-Zeile, ein `>>>`-Beispiel im Docstring, BOM oder Zeilenenden —,
 ist es keine reine Kopftext-Änderung: Shebang und Kodierung sind

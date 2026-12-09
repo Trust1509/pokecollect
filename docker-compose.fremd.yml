@@ -1,0 +1,35 @@
+# Override für die Tür-Probe FREMDEN Codes (#152) — nur zusammen mit
+# docker-compose.smoke.yml und nur über `sh scripts/fremd-pruefen.sh stapel`.
+# Das Skript prüft vorher den Auszug und dass Bau- und Abhängigkeitsdateien
+# gleich der vertrauten Kopie sind, baut api und web selbst OHNE Netz
+# (installiert wird nur im vertraut gebauten Kopf des Dockerfiles) und misst
+# danach das Netz des Stapels.
+#
+#   - KEIN Docker-Netz: db läuft mit `network_mode: none`, api und web teilen
+#     dessen Netz-Namensraum (`service:db`) — nur `lo`, kein Gateway; alle
+#     drei erreichen sich über 127.0.0.1. Ein `internal`-Netz reichte nicht:
+#     Sein Gateway erreicht Dienste der Docker-VM (gemessen 08.12.2026:
+#     Port 111 und ein hoher Port antworteten ohne eigenes Zutun).
+#   - Darum zeigen DATABASE_URL, CORS und die Web-Bau-URL auf localhost, und
+#     der Next-Server bindet an 127.0.0.1 (HOSTNAME). Wer im Stapel probt,
+#     startet seinen Probe-Container mit `--network container:<projekt>-db-1`.
+#   - api und web baut und zieht Compose nicht (`up --no-build`,
+#     `pull_policy: never`): Es nimmt die Abbilder `<projekt>-api`/`-web`,
+#     die das Skript gebaut hat. db ist das vertraute postgres-Abbild aus
+#     docker-compose.smoke.yml.
+services:
+  db:
+    network_mode: none
+  api:
+    image: ${FREMD_ABBILD_API:?nur über scripts/fremd-pruefen.sh}
+    pull_policy: never
+    network_mode: service:db
+    environment:
+      - DATABASE_URL=postgresql://pokecollect:pokecollect@127.0.0.1:5432/pokecollect
+      - CORS_ORIGINS=http://localhost:3000
+  web:
+    image: ${FREMD_ABBILD_WEB:?nur über scripts/fremd-pruefen.sh}
+    pull_policy: never
+    network_mode: service:db
+    environment:
+      - HOSTNAME=127.0.0.1
