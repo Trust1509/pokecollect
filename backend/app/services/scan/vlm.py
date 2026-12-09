@@ -94,8 +94,10 @@ class ReaderResult:
 
     - reads:      erkannte Karten; None = kein verwertbares Ergebnis
                   (Aufrufer weicht auf lokale OCR aus).
-    - tokens:     Tokenverbrauch eines ZÄHLBAREN Calls; None = kein
-                  abrechenbarer Call (Fehler vor/ohne gültige Antwort).
+    - tokens:     Tokenverbrauch einer gültigen (200-)Antwort; None = keine
+                  solche Antwort. Im Gemini-Pfad zählt die Anfrage selbst
+                  seit #145 der Aufrufer je Versuch (`vor_versuch`), nicht
+                  über dieses Feld.
     - fehler_art: None = ok bzw. kein harter Fehler; sonst FEHLER_* als
                   maschinenlesbarer Fallback-Grund.
     """

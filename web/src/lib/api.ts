@@ -470,7 +470,7 @@ export type ScanCandidate = {
   foil_options: string[];
 };
 
-export type GeminiHinweisArt = "tageslimit" | "rate_limit" | "key_ungueltig" | "gemini_fehler" | "reader_fehler";
+export type GeminiHinweisArt = "tageslimit" | "rate_limit" | "key_ungueltig" | "gemini_fehler" | "reader_fehler" | "zaehlung_fehler";
 
 export type ScanResponse = {
   engine: string;

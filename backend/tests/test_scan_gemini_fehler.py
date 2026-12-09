@@ -17,7 +17,7 @@ def gemini_fehler(monkeypatch):
     """Installiert einen Gemini-Mock, der die gewünschte Fehlerart zurückgibt."""
 
     def _install(fehler_art):
-        async def fake_extract(data, api_key, model=None, mime_type="image/jpeg"):
+        async def fake_extract(data, api_key, model=None, mime_type="image/jpeg", *, vor_versuch=None):
             return GeminiResult(None, None, fehler_art)
 
         monkeypatch.setattr(gemini, "is_enabled", lambda key: True)

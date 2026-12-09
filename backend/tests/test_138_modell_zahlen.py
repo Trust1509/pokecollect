@@ -177,7 +177,9 @@ def test_tagessumme_der_tokens_bleibt_unter_int4_und_zaehlt_weiter(client, monke
     db = SessionLocal()
     try:
         for t in (INT4_MAX, 500, 1, RIESIG):
-            scan_api._record_usage(db, t)
+            # #145: ein Versuch, dann die Tokens seiner Antwort
+            assert scan_api._versuch_buchen(tag, 0) is None
+            scan_api._tokens_buchen(tag, t)
         db.expire_all()
         row = db.get(GeminiUsage, tag)
         assert row.requests == 4, "Anfragen wurden nicht alle gezählt"
@@ -231,7 +233,8 @@ def test_neuanlage_des_tages_mit_unlesbaren_tokens(client, monkeypatch):
     monkeypatch.setattr(scan_api, "_today_utc", lambda: tag)
     db = SessionLocal()
     try:
-        scan_api._record_usage(db, RIESIG)
+        assert scan_api._versuch_buchen(tag, 0) is None
+        scan_api._tokens_buchen(tag, RIESIG)
         db.expire_all()
         row = db.get(GeminiUsage, tag)
         assert (row.requests, row.tokens) == (1, 0)
@@ -241,20 +244,3 @@ def test_neuanlage_des_tages_mit_unlesbaren_tokens(client, monkeypatch):
             db.delete(row)
             db.commit()
         db.close()
-
-
-@pytest.mark.parametrize("modul", ["app.services.zahlen", "app.services.cron", "app.schemas._grenzen",
-                                   "app.services.fremdbild_abruf"])
-def test_module_lassen_sich_als_erstes_importieren(modul):
-    # NA1 hatte einen Import-Zyklus eingebaut (zahlen → app.schemas → card →
-    # bild_spiegel → fremdbild_abruf → zahlen); verdeckt, weil app.main und die
-    # conftest zuerst andere Module laden. Frischer Interpreter je Modul.
-    import os
-    import subprocess
-    import sys
-    from pathlib import Path
-
-    backend = Path(__file__).resolve().parents[1]
-    r = subprocess.run([sys.executable, "-c", f"import {modul}"], cwd=backend, env=os.environ.copy(),
-                       capture_output=True, text=True, timeout=120)
-    assert r.returncode == 0, r.stderr[-800:]

@@ -23,7 +23,13 @@ def gemini_calls(monkeypatch):
     """Gemini als aktiviert simulieren; Aufrufe zählen statt echter API-Calls."""
     calls: list[str] = []
 
-    async def fake_extract(data, api_key, model=None, mime_type="image/jpeg"):
+    async def fake_extract(data, api_key, model=None, mime_type="image/jpeg", *, vor_versuch=None):
+        # #145: wie das echte extract — vor dem Senden bucht der Aufrufer den
+        # Versuch; lehnt er ab (Tageslimit), wird nichts gesendet.
+        if vor_versuch is not None:
+            art = await vor_versuch()
+            if art is not None:
+                return GeminiResult(None, None, art)
         calls.append(mime_type)
         return GeminiResult([], 7)  # keine Karten erkannt, 7 Tokens verbraucht
 
@@ -134,7 +140,7 @@ def test_scan_below_limit_uses_gemini(client, gemini_calls, tageszaehler_zurueck
     assert body["limit_erreicht"] is False
     assert body["hinweis"] is None
 
-    # _record_usage wurde vom Aufrufer gebucht (Issue #9: aus gemini.py gehoben)
+    # Der Aufrufer bucht (Issue #9: aus gemini.py gehoben; #145: je Versuch)
     usage_after = client.get("/api/v1/scan/usage").json()["today"]
     assert usage_after["requests"] == usage_before["requests"] + 1
     assert usage_after["tokens"] == usage_before["tokens"] + 7
@@ -213,7 +219,7 @@ def _tageszaehler_setzen(anfragen: int) -> None:
 @pytest.mark.parametrize("roh", ["²", "1__0", "_10", "+ 2"])
 def test_scan_mit_unlesbarem_limit_laeuft_ueber_gemini(client, gemini_calls, limit_roh, png_bytes,
                                                         roh):
-    # #124/#139: vorher warf int("²") in _gemini_limit_reached → jeder Scan 500.
+    # #124/#139: vorher warf int("²") in der Limit-Prüfung → jeder Scan 500.
     # Unlesbar = 0 = UNBEGRENZT, wie die Einstellungsseite es anzeigt. Ein sehr
     # hoher Tageszähler trennt „unbegrenzt" von „irgendein Ersatz-Limit"
     # (Blindprüfer #139 NA1: Ersatzwert 1500 oder „or 5" blieb sonst grün).

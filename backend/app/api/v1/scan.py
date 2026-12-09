@@ -8,15 +8,17 @@ GET  /api/v1/scan/status   welche Engine aktiv ist (für die UI)
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from datetime import datetime, timezone
+from typing import Optional
 
 from fastapi import APIRouter, BackgroundTasks, Depends, File, Form, HTTPException, UploadFile
 from sqlalchemy import func, select, text
 from sqlalchemy.orm import Session
 
 from app.config import settings
-from app.database import get_db
+from app.database import SessionLocal, get_db
 from app.models.card import PokemonCard
 from app.models.collection import Collection, collection_cards
 from app.models.gemini_usage import GeminiUsage
@@ -110,51 +112,95 @@ def gemini_tageslimit(db: Session) -> int:
     return max(0, einstellung_als_zahl(_setting(db, "gemini_daily_limit", "0"), 0))
 
 
-def _gemini_limit_reached(db: Session) -> bool:
-    """
-    Manuelles Tageslimit (Setting gemini_daily_limit) DURCHSETZEN (Issue #3).
-    0 = unbegrenzt (bisherige Nur-Anzeige-Semantik bleibt für 0 erhalten).
-    """
-    # #124: ein unlesbarer Wert (Restore eines Alt-Backups) gab 500 bei jedem
-    # Scan; jetzt 0 = unbegrenzt, wie die Einstellungsseite ihn anzeigt (_int_or).
-    limit = gemini_tageslimit(db)
-    if limit <= 0:
-        return False
-    row = db.get(GeminiUsage, _today_utc())
-    return bool(row and (row.requests or 0) >= limit)
+# #145 Punkt 4: Eine Buchung wartet höchstens so lange auf eine fremde Sperre der
+# Tageszeile (etwa einen langen Restore) und gibt dann auf, statt den Scan
+# unbegrenzt hängen zu lassen. Gewöhnliche Buchungen halten die Sperre nur
+# Millisekunden.
+_SPERRFRIST = "2s"
+
+# #145: EIN Versuch = EIN Platz im Tageszähler, atomar mit der Limit-Prüfung.
+# Die WHERE-Klausel des Konflikt-Zweigs lässt die Zeile unverändert, wenn das
+# Limit erreicht ist — dann liefert RETURNING keine Zeile. Die Neuanlage (noch
+# keine Tageszeile) bucht 1, was jedes Limit ab 1 erlaubt. Gerechnet in bigint,
+# gedeckelt bei INT4_MAX (#138/#140).
+_VERSUCH_SQL = text(
+    "INSERT INTO gemini_usage (day, requests, tokens) VALUES (:day, 1, 0) "
+    "ON CONFLICT (day) DO UPDATE SET "
+    "requests = LEAST(gemini_usage.requests::bigint + 1, :kappe) "
+    "WHERE CAST(:grenze AS bigint) <= 0 OR gemini_usage.requests < CAST(:grenze AS bigint) "
+    "RETURNING requests"
+)
+
+_TOKENS_SQL = text(
+    "INSERT INTO gemini_usage (day, requests, tokens) VALUES (:day, 0, :tok) "
+    "ON CONFLICT (day) DO UPDATE SET "
+    "tokens = LEAST(gemini_usage.tokens::bigint + :tok, :kappe)"
+)
 
 
-def _record_usage(db: Session, total_tokens: int) -> None:
-    """
-    Zählt eine Gemini-Anfrage + Tokens für den aktuellen UTC-Tag.
+def _fehler_kurz(exc: Exception) -> str:
+    """#145 Punkt 9: Fehlerart + SQLSTATE statt des ganzen SQL samt Parametern."""
+    code = getattr(getattr(exc, "orig", None), "pgcode", None)
+    return type(exc).__name__ + (f" (SQLSTATE {code})" if code else "")
 
-    #140: EIN atomares Upsert auf den Primärschlüssel `day` statt Lesen–Ändern–
-    Schreiben in Python — gleichzeitige Scans verloren sonst Buchungen (zwei
-    Sessions lasen denselben Stand; bei fehlender Tageszeile scheiterte das
-    zweite INSERT am Schlüssel und wurde still gefangen). Die Zeilensperre des
-    Upserts serialisiert die Buchungen. Gerechnet wird in bigint: In SQL liefen
-    `requests + 1` und die Tokensumme in int4 über (22003), bevor `LEAST`
-    griffe; beide Spalten bleiben bei INT4_MAX gedeckelt (#138). Scheitert die
-    Buchung, rollt sie die Session zurück — der Scan nutzt dieselbe Session
-    danach weiter (#140 NA1: ohne Rollback „current transaction is aborted“).
+
+def _buchen(sql, params: dict) -> bool:
+    """
+    Führt eine Buchung in EIGENER, kurzer Transaktion aus (#145 Punkt 3): Die
+    Request-Session des Scans wird weder bestätigt noch zurückgerollt, egal was
+    sie schon trägt. Rückgabe: ob eine Zeile zurückkam (nur für RETURNING).
+    Wirft bei Datenbankfehlern; die Aufrufer entscheiden, was das heißt.
+    """
+    with SessionLocal() as s:
+        try:
+            s.execute(text(f"SET LOCAL lock_timeout = '{_SPERRFRIST}'"))
+            res = s.execute(sql, params)
+            zeile = res.first() if res.returns_rows else None
+            s.commit()
+        except Exception:
+            s.rollback()
+            raise
+    return zeile is not None
+
+
+def _versuch_buchen(tag: str, limit: int) -> Optional[str]:
+    """
+    #145 (Owner 06.12.2026: jeder Versuch zählt): bucht EINEN Gemini-Versuch für
+    `tag`, BEVOR er gesendet wird — auch Wiederholungen nach 429/5xx und
+    Versuche, die endgültig scheitern.
+
+    Rückgabe: None = gebucht, senden; `gemini.FEHLER_TAGESLIMIT` = Limit
+    erreicht, nicht senden, nicht gezählt; `gemini.FEHLER_ZAEHLUNG` = die
+    Buchung selbst scheiterte (Datenbankfehler, Sperrfrist abgelaufen) — dann
+    wird ebenfalls NICHT gesendet (#145 NA1, Fremdprüfer): ein Versuch, der sich
+    nicht zählen lässt, darf nicht hinausgehen. Das ersetzt das „Nutzung zählen
+    stört den Scan nie" aus #140; der Scan läuft weiter, nur über die lokale OCR.
+
+    Atomar mit der Limit-Prüfung (#145 Punkt 2): Gleichzeitige Scans können das
+    Limit nicht mehr um ihre Anzahl überschreiten — die Zeilensperre des Upserts
+    serialisiert sie, und jeder sieht den Stand des vorigen.
+
+    Das Limit wird auf INT4_MAX geklemmt (#145 NA1, beide Prüfer): Der Zähler
+    deckelt dort; ein höheres Limit erlaubte am Deckel unbegrenzt weiter, und
+    ein Rohwert über bigint (Restore eines Alt-Backups) ließ das CAST scheitern.
     """
     try:
-        db.execute(
-            text(
-                "INSERT INTO gemini_usage (day, requests, tokens) "
-                "VALUES (:day, 1, :tok) "
-                "ON CONFLICT (day) DO UPDATE SET "
-                "requests = LEAST(gemini_usage.requests::bigint + 1, :kappe), "
-                "tokens = LEAST(gemini_usage.tokens::bigint + :tok, :kappe)"
-            ),
-            {"day": _today_utc(), "tok": vlm.token_zahl(total_tokens), "kappe": INT4_MAX},
-        )
-        db.commit()
-    except Exception as exc:  # Nutzung tracken darf den Scan nie stören
-        db.rollback()
-        # #140 NA1: warning statt debug — eine still scheiternde Buchung setzt das
-        # Tageslimit außer Kraft und muss im üblichen Log sichtbar sein.
-        log.warning("Gemini-Usage konnte nicht gezählt werden: %s", exc)
+        if _buchen(_VERSUCH_SQL, {"day": tag, "grenze": min(limit, INT4_MAX), "kappe": INT4_MAX}):
+            return None
+        return gemini.FEHLER_TAGESLIMIT
+    except Exception as exc:
+        log.warning("Gemini-Versuch konnte nicht gezählt werden – nicht gesendet: %s",
+                    _fehler_kurz(exc))
+        return gemini.FEHLER_ZAEHLUNG
+
+
+def _tokens_buchen(tag: str, total_tokens: int) -> None:
+    """Bucht die Tokens einer gültigen Antwort für `tag` (der Versuch selbst ist
+    schon gezählt). Scheitern ist nur eine Warnung im Log (#140)."""
+    try:
+        _buchen(_TOKENS_SQL, {"day": tag, "tok": vlm.token_zahl(total_tokens), "kappe": INT4_MAX})
+    except Exception as exc:
+        log.warning("Gemini-Tokens konnten nicht gezählt werden: %s", _fehler_kurz(exc))
 
 
 @router.get("/models")
@@ -202,6 +248,8 @@ _GEMINI_HINWEIS = {
     gemini.FEHLER_RATE: "Gemini-Rate-Limit erreicht – Erkennung über lokale OCR.",
     gemini.FEHLER_KEY: "Gemini-API-Key ungültig oder fehlt – Erkennung über lokale OCR.",
     gemini.FEHLER_GEMINI: "Gemini nicht erreichbar – Erkennung über lokale OCR.",
+    gemini.FEHLER_TAGESLIMIT: "Gemini-Tageslimit erreicht – Erkennung über lokale OCR.",
+    gemini.FEHLER_ZAEHLUNG: "Gemini-Nutzung ließ sich nicht zählen – Erkennung über lokale OCR.",
 }
 
 
@@ -278,28 +326,46 @@ async def scan(
     # die Karte; bei fehlendem Key/hartem Fehler/„ocr" greift die lokale OCR.
     provider, reader_key, reader_model, reader_base = _reader_config(db)
     if provider == "gemini" and gemini.is_enabled(reader_key):
-        if _gemini_limit_reached(db):
-            limit_erreicht = True
-            hinweis_art = "tageslimit"
-            hinweis = "Gemini-Tageslimit erreicht – Erkennung über lokale OCR."
-            log.info("Gemini-Tageslimit erreicht – Scan fällt auf lokale OCR zurück.")
-        else:
-            result = await gemini.extract(
-                data, api_key=reader_key, model=reader_model, mime_type=mime)
-            if result.tokens is not None:
-                _record_usage(db, result.tokens)
+        # #145 (Owner 06.12.2026: jeder Versuch zählt): Jeder Versuch — auch
+        # eine Wiederholung nach 429/5xx, auch einer, der endgültig scheitert —
+        # bucht VOR dem Senden atomar einen Platz im Tageszähler; ist das Limit
+        # erreicht oder scheitert die Buchung, wird nicht gesendet
+        # (FEHLER_TAGESLIMIT bzw. FEHLER_ZAEHLUNG). Das ersetzt die
+        # frühere Vorprüfung, die nicht atomar mit dem Aufruf war (#145
+        # Punkt 2). EIN Tag je Scan, damit Versuche und Tokens eines Scans nicht
+        # über Mitternacht auseinanderfallen.
+        tag = _today_utc()
+        limit = gemini_tageslimit(db)
+
+        async def vor_versuch() -> Optional[str]:
+            # Im Thread (#145 NA1): Die Buchung wartet ggf. auf eine Verbindung
+            # aus dem Pool oder auf die Sperrfrist — das darf die Ereignisschleife
+            # und damit andere Anfragen nicht anhalten.
+            art = await asyncio.to_thread(_versuch_buchen, tag, limit)
+            if art is None:
                 # Live-Verbrauch (RPM/TPM) im 60s-Fenster mitzählen (Issue #22).
-                gemini_rate.record(requests=1, tokens=result.tokens)
-            if result.reads is not None:
-                reads = result.reads
-                engine = "gemini"
-            elif result.fehler_art:
-                # Harter Gemini-Fehler → OCR-Fallback, Ursache nach außen melden.
-                hinweis_art = result.fehler_art
-                hinweis = _GEMINI_HINWEIS.get(result.fehler_art)
-                # Rate-Limit ist wie das Tageslimit ein erreichtes Kontingent →
-                # limit_erreicht (grobes Bool für Bestandskonsumenten).
-                limit_erreicht = result.fehler_art == gemini.FEHLER_RATE
+                gemini_rate.record(requests=1, tokens=0)
+            return art
+
+        result = await gemini.extract(
+            data, api_key=reader_key, model=reader_model, mime_type=mime,
+            vor_versuch=vor_versuch)
+        if result.tokens:
+            await asyncio.to_thread(_tokens_buchen, tag, result.tokens)
+            gemini_rate.record(requests=0, tokens=result.tokens)
+        if result.reads is not None:
+            reads = result.reads
+            engine = "gemini"
+        elif result.fehler_art:
+            # Harter Gemini-Fehler oder Tageslimit → OCR-Fallback, Ursache nach
+            # außen melden.
+            hinweis_art = result.fehler_art
+            hinweis = _GEMINI_HINWEIS.get(result.fehler_art)
+            if result.fehler_art == gemini.FEHLER_TAGESLIMIT:
+                log.info("Gemini-Tageslimit erreicht – Scan fällt auf lokale OCR zurück.")
+            # Rate-Limit ist wie das Tageslimit ein erreichtes Kontingent →
+            # limit_erreicht (grobes Bool für Bestandskonsumenten).
+            limit_erreicht = result.fehler_art in (gemini.FEHLER_RATE, gemini.FEHLER_TAGESLIMIT)
     elif provider in ("openai", "openrouter") and vlm.is_enabled(reader_key):
         result = await vlm.extract(
             data, base_url=reader_base, api_key=reader_key, model=reader_model,

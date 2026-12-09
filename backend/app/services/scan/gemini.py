@@ -17,7 +17,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import logging
-from typing import Optional
+from typing import Awaitable, Callable, Optional
 
 import httpx
 
@@ -43,6 +43,16 @@ _post_mit_retry = vlm.post_with_retry
 FEHLER_KEY = vlm.FEHLER_KEY       # 401/403 – dauerhaft, KEIN Retry
 FEHLER_RATE = vlm.FEHLER_RATE     # 429 erschöpft – Limit erreicht
 FEHLER_GEMINI = "gemini_fehler"   # 5xx/Timeout/Netz/sonstiges erschöpft
+FEHLER_TAGESLIMIT = "tageslimit"  # #145: eigenes Tageslimit, Versuch NICHT gesendet
+FEHLER_ZAEHLUNG = "zaehlung_fehler"  # #145: Versuch nicht zählbar, NICHT gesendet
+
+
+class _VersuchAbgelehnt(Exception):
+    """Der Aufrufer hat einen Versuch abgelehnt (vor_versuch → Fehlerart)."""
+
+    def __init__(self, art: str):
+        super().__init__(art)
+        self.art = art
 
 
 def is_enabled(api_key: Optional[str]) -> bool:
@@ -56,6 +66,7 @@ async def extract(
     mime_type: str = "image/jpeg",
     *,
     sleep=asyncio.sleep,
+    vor_versuch: Optional[Callable[[], Awaitable[Optional[str]]]] = None,
 ) -> GeminiResult:
     """
     Schickt das Bild an Gemini und liefert ein `GeminiResult`.
@@ -64,6 +75,13 @@ async def extract(
     exponentiellem Backoff wiederholt (Issue #21); dauerhafte Fehler (401/403 =
     ungültiger/fehlender Key) NICHT. `sleep` ist injizierbar, damit Tests den
     Backoff ohne reales Warten durchlaufen.
+
+    `vor_versuch` (#145, Owner 06.12.2026: jeder Versuch zählt) läuft vor
+    JEDEM Senden, auch vor jeder Wiederholung, und bucht den Versuch. Liefert
+    er None, wird gesendet; liefert er eine Fehlerart (FEHLER_TAGESLIMIT,
+    FEHLER_ZAEHLUNG), entfallen dieser und alle weiteren Versuche, und das
+    Ergebnis trägt diese Fehlerart. Ohne Key wird nichts gesendet und nichts
+    gebucht.
     """
     if not api_key:
         return GeminiResult(None, None, None)
@@ -89,9 +107,17 @@ async def extract(
 
     async with httpx.AsyncClient(timeout=60.0) as client:
         async def do_post():
+            if vor_versuch is not None:
+                art = await vor_versuch()
+                if art is not None:
+                    raise _VersuchAbgelehnt(art)
             return await client.post(url, params={"key": api_key}, json=payload)
 
-        resp = await _post_mit_retry(do_post, sleep=sleep)
+        try:
+            resp = await _post_mit_retry(do_post, sleep=sleep)
+        except _VersuchAbgelehnt as abgelehnt:
+            log.info("Gemini-Versuch nicht gesendet (%s) – kein weiterer Versuch.", abgelehnt.art)
+            return GeminiResult(None, None, abgelehnt.art)
 
     return _klassifiziere(resp)
 
@@ -116,15 +142,16 @@ def _klassifiziere(resp) -> GeminiResult:
 def _parse_erfolg(resp) -> GeminiResult:
     """
     Parst eine erfolgreiche (200) Antwort in Karten + Tokenzahl. Ein unlesbarer
-    Inhalt ist KEIN harter Fehler (fehler_art=None): der Call fand statt (Tokens
-    ggf. gebucht), es gab nur keine verwertbaren Karten → stiller OCR-Fallback.
+    Inhalt ist KEIN harter Fehler (fehler_art=None): der Call fand statt (der
+    Versuch ist gebucht, Tokens ggf. auch), es gab nur keine verwertbaren
+    Karten → stiller OCR-Fallback.
     """
     try:
         data = resp.json()
     except (ValueError, RecursionError) as exc:
         log.warning("Gemini-Antwort kein JSON: %s", exc)
-        # #138: Der Aufruf FAND statt (200) — er zählt gegen das Tageslimit, nur
-        # ohne Tokens. Vorher tokens=None → gar nicht gebucht.
+        # #138: Der Aufruf FAND statt (200), nur ohne lesbare Tokens → 0. Den
+        # Versuch selbst bucht seit #145 der Aufrufer vor dem Senden.
         return GeminiResult(None, 0, None)
 
     # Erfolgreicher (kontingentierter) Call → Tokens an den Aufrufer melden
