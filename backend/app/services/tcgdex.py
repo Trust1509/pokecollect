@@ -22,6 +22,8 @@ from urllib.parse import urlparse
 import httpx
 from pydantic import BaseModel, Field
 
+from app.services.zahlen import int4_aus_fremddaten
+
 log = logging.getLogger(__name__)
 
 API_BASE = "https://api.tcgdex.net/v2"
@@ -127,7 +129,9 @@ class TcgdexCard(BaseModel):
 
     @property
     def dex_id(self) -> Optional[int]:
-        return self.dexId[0] if self.dexId else None
+        # #137: füllt Integer-Spalten (Katalog, Karte) — außerhalb von
+        # 0..INT4_MAX → None statt eines gesprengten Schreibvorgangs.
+        return int4_aus_fremddaten(self.dexId[0]) if self.dexId else None
 
 
 class TcgdexSetBrief(BaseModel):

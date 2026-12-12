@@ -22,6 +22,7 @@ from sqlalchemy import select
 from app.database import SessionLocal
 from app.models.pokemon_set import PokemonSet
 from app.services import tcgdex
+from app.services.zahlen import int4_aus_fremddaten
 
 log = logging.getLogger(__name__)
 
@@ -124,6 +125,24 @@ def apply_bridge_to_seed() -> None:
         db.close()
 
 
+def _kartenzahl(detail: dict, brief, feld: str) -> Optional[int]:
+    """
+    Kartenzahl `feld` („official"/„total") eines Sets: aus den Set-Details,
+    sonst aus dem Listeneintrag `brief` (wie bisher: 0 oder fehlend → Liste).
+    #137: beide Quellen kommen roh aus dem TCGdex-JSON und füllen eine
+    Integer-Spalte — was nicht als Zahl von 0 bis INT4_MAX lesbar ist, zählt
+    als fehlend. Vorher sprengte ein Wert über int4 den Commit des ganzen
+    Set-Syncs, und ein `cardCount`, das kein Objekt ist, warf schon beim Lesen.
+    """
+    cc = detail.get("cardCount")
+    wert = int4_aus_fremddaten(cc.get(feld) if isinstance(cc, dict) else None)
+    if wert:
+        return wert
+    if brief is not None and brief.cardCount is not None:
+        return int4_aus_fremddaten(getattr(brief.cardCount, feld))
+    return None
+
+
 async def _fetch_all_details(set_ids: list[str], lang: str = "en") -> dict[str, dict]:
     """Holt Set-Details nebenläufig (begrenzt). Liefert {set_id: detail_json}."""
     sem = asyncio.Semaphore(_DETAIL_CONCURRENCY)
@@ -181,10 +200,9 @@ async def _sync_region_sets(
         if code in used_codes:
             log.warning("Region %s: Set-Code %r bereits belegt — übersprungen.", region, code)
             continue
-        cc = d.get("cardCount") or {}
         row = PokemonSet(code=code, name=(d.get("name") or s.name or sid), set_id=sid)
-        row.card_count_official = cc.get("official") or (s.cardCount.official if s.cardCount else None)
-        row.card_count_total = cc.get("total") or (s.cardCount.total if s.cardCount else None)
+        row.card_count_official = _kartenzahl(d, s, "official")
+        row.card_count_total = _kartenzahl(d, s, "total")
         if serie:
             row.series_id = serie
         logo = d.get("logo") or s.logo
@@ -238,9 +256,8 @@ async def sync_sets() -> dict:
 
     def _enrich(row, src, d, de_src):
         row.name_en = d.get("name") or (src.name if src else None) or row.name_en
-        cc = d.get("cardCount") or {}
-        official = cc.get("official") or (src.cardCount.official if src and src.cardCount else None)
-        total = cc.get("total") or (src.cardCount.total if src and src.cardCount else None)
+        official = _kartenzahl(d, src, "official")
+        total = _kartenzahl(d, src, "total")
         if official is not None:
             row.card_count_official = official
         if total is not None:

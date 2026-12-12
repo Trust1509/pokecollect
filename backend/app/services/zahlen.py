@@ -45,6 +45,26 @@ def ganzzahl_aus_text(text: Optional[str], max_wert: Optional[int] = None) -> Op
     return wert
 
 
+def int4_aus_fremddaten(wert) -> Optional[int]:
+    """
+    Ganzzahl aus fremden JSON-Daten (TCGdex, TCGplayer) für eine Spalte vom
+    Typ integer (#137): der Wert, wenn er eine Ganzzahl von 0 bis `INT4_MAX`
+    ist oder ein Text aus ASCII-Ziffern in diesem Bereich; sonst `None`
+    (Wahrheitswerte, Kommazahlen, negative Werte, Listen, über int4, Ziffern
+    anderer Schriften). Ein Wert über int4 sprengt sonst den Schreibvorgang
+    (SQLSTATE 22003) und mit ihm die Transaktion des ganzen Laufs. Ziffern
+    anderer Schriften („١٢") nahm PostgreSQL beim Schreiben nie an — als
+    Schlüssel gelesen, träfen sie ein anderes Produkt (Gegenprüfer). Wirft nie.
+    """
+    if isinstance(wert, bool):  # bool ist eine Unterklasse von int
+        return None
+    if isinstance(wert, int):
+        return wert if 0 <= wert <= INT4_MAX else None
+    if isinstance(wert, str) and wert.isascii():
+        return ganzzahl_aus_text(wert, max_wert=INT4_MAX)
+    return None
+
+
 def einstellung_als_zahl(value, default: int) -> int:
     """
     Zahl aus einer Einstellung (Tabelle `app_settings`, alles Text) — EINE

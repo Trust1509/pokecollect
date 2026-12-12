@@ -17,6 +17,8 @@ from urllib.parse import urlparse
 
 import httpx
 
+from app.services.zahlen import ganzzahl_aus_text
+
 log = logging.getLogger(__name__)
 
 BASE = "https://tcgcsv.com/tcgplayer"
@@ -115,7 +117,9 @@ def product_denominator(product: dict) -> Optional[int]:
         return None
     tail = raw.split("/", 1)[1].strip()
     m = re.match(r"^0*(\d+)$", tail)
-    return int(m.group(1)) if m else None
+    # #137: über Pythons Stellengrenze → None statt ValueError (das kippte den
+    # Preis-Abgleich des ganzen Sets).
+    return ganzzahl_aus_text(m.group(1)) if m else None
 
 
 def product_pattern(product: dict) -> Optional[str]:

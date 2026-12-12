@@ -31,7 +31,7 @@ from app.services.card_creation import create_owned_card
 from app.services.collection_slots import next_free_position
 from app.services.scan.resolver import _map_rarity
 from app.services.settings import get_setting
-from app.services.zahlen import INT4_MAX, ganzzahl_aus_text
+from app.services.zahlen import INT4_MAX, ganzzahl_aus_text, int4_aus_fremddaten
 
 log = logging.getLogger(__name__)
 
@@ -459,9 +459,11 @@ async def fill_region_from_tcgplayer(db: Session, region: str = "ja") -> dict:
             touched = False
             for card_id, local_id in rows:
                 lid = local_id or ""
-                # isascii() zusätzlich zu isdigit(): „²".isdigit() ist True, aber
-                # int(„²") wirft — nur echte ASCII-Ziffern normalisieren.
-                key = str(int(lid)) if (lid.isascii() and lid.isdigit()) else lid
+                # Führende Nullen weg, wie product_number es tut („009" → „9",
+                # „000" → „0"). Nur echte ASCII-Ziffern: „²".isdigit() ist True.
+                # #137: ohne int() — das warf ab 4301 Stellen, und das Set fiel
+                # bei jedem Lauf aus dem Preis-Abgleich.
+                key = (lid.lstrip("0") or "0") if (lid.isascii() and lid.isdigit()) else lid
                 slots = num_to_slots.get(key)
                 if not slots:
                     continue
@@ -528,7 +530,14 @@ async def fill_region_from_tcgplayer(db: Session, region: str = "ja") -> dict:
             # Sealed-Katalog (#46): Produkte ohne Nummer upserten — echte
             # Produkte für den Picker, mit CDN-Bild + täglichem Marktpreis.
             for sp in sealed_products:
-                spid = sp["productId"]
+                # #137: productId füllt den Primärschlüssel (integer) — ein Wert
+                # über int4 (oder kein Ganzzahlwert) sprengte das Schreiben und
+                # mit dem Rollback die Preise des ganzen Sets. Solche Produkte
+                # überspringen; 0 ist kein verknüpfbares Produkt (sealed.py).
+                roh_id = sp.get("productId")
+                spid = int4_aus_fremddaten(roh_id)
+                if not spid:
+                    continue
                 row_s = db.get(SealedCatalog, spid)
                 if row_s is None:
                     row_s = SealedCatalog(product_id=spid, region=region,
@@ -542,7 +551,9 @@ async def fill_region_from_tcgplayer(db: Session, region: str = "ja") -> dict:
                 img_s = tcgcsv.hires_image_url(sp)
                 if img_s:
                     row_s.image_url = img_s
-                usd_s = tcgcsv.market_usd_for(price_rows, spid)
+                # Preissätze mit der ROHEN Kennung suchen (Vergleich per ==, wie
+                # vorher): ein Text-productId „123" findet seinen Text-Preissatz.
+                usd_s = tcgcsv.market_usd_for(price_rows, roh_id)
                 if usd_s is not None:
                     row_s.price_usd = usd_s
                     row_s.price_usd_updated = stamp
