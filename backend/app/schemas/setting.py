@@ -20,7 +20,7 @@ DEFAULTS: dict[str, str] = {
     "cardmarket_access_secret": "",
     "gemini_api_key": "",
     "gemini_model": "gemini-2.5-flash",
-    "gemini_daily_limit": "0",   # 0 = unbekannt/kein Limit anzeigen
+    "gemini_daily_limit": "0",   # 0 = kein Limit (wird so durchgesetzt)
     # Scan-Stufe B (Issue #57): pluggbares Lese-Modell. "gemini" (Default,
     # rückwärtskompatibel) | "openai" | "openrouter" | "ocr" (nur lokal).
     "scan_reader_provider": "gemini",

@@ -67,34 +67,9 @@ def tageszaehler_zurueck():
         db.close()
 
 
-@pytest.fixture()
-def daily_limit_reached(client, tageszaehler_zurueck):
-    """Limit 1 setzen + heutigen Zähler auf 1 → Limit erreicht; danach den
-    vorherigen ROHWERT der Einstellung zurücklegen (#141 NA1: vorher immer 0)
-    und den Zähler über tageszaehler_zurueck."""
+def _limit_roh_zurueck(limit_vorher) -> None:
+    """Legt den ROHWERT von gemini_daily_limit zurück (None = Zeile gab es nicht)."""
     from app.models.setting import AppSetting
-
-    db = SessionLocal()
-    try:
-        row = db.get(AppSetting, "gemini_daily_limit")
-        limit_vorher = row.value if row else None
-    finally:
-        db.close()
-
-    r = client.put("/api/v1/settings", json={"gemini_daily_limit": 1})
-    assert r.status_code == 200
-    db = SessionLocal()
-    try:
-        row = db.get(GeminiUsage, _today())
-        if row:
-            row.requests = 1
-        else:
-            db.add(GeminiUsage(day=_today(), requests=1, tokens=0))
-        db.commit()
-    finally:
-        db.close()
-
-    yield
 
     db = SessionLocal()
     try:
@@ -109,6 +84,50 @@ def daily_limit_reached(client, tageszaehler_zurueck):
         db.commit()
     finally:
         db.close()
+
+
+def _limit_erreicht(client):
+    """Aufbau und Abbau von daily_limit_reached als Generator (eigene Funktion,
+    damit der Test unten den Aufbau-Fehler gezielt auslösen kann)."""
+    from app.models.setting import AppSetting
+
+    db = SessionLocal()
+    try:
+        row = db.get(AppSetting, "gemini_daily_limit")
+        limit_vorher = row.value if row else None
+    finally:
+        db.close()
+
+    try:
+        r = client.put("/api/v1/settings", json={"gemini_daily_limit": 1})
+        assert r.status_code == 200
+        db = SessionLocal()
+        try:
+            row = db.get(GeminiUsage, _today())
+            if row:
+                row.requests = 1
+            else:
+                db.add(GeminiUsage(day=_today(), requests=1, tokens=0))
+            db.commit()
+        finally:
+            db.close()
+    except BaseException:
+        # pytest räumt bei einer Ausnahme vor dem yield nicht auf (#153).
+        _limit_roh_zurueck(limit_vorher)
+        raise
+
+    yield
+
+    _limit_roh_zurueck(limit_vorher)
+
+
+@pytest.fixture()
+def daily_limit_reached(client, tageszaehler_zurueck):
+    """Limit 1 setzen + heutigen Zähler auf 1 → Limit erreicht; danach den
+    vorherigen ROHWERT der Einstellung zurücklegen (#141 NA1: vorher immer 0)
+    und den Zähler über tageszaehler_zurueck. Scheitert der Aufbau vor dem
+    yield, legt _limit_erreicht den Rohwert ebenfalls zurück (#153)."""
+    yield from _limit_erreicht(client)
 
 
 def test_scan_limit_falls_back_to_ocr(client, gemini_calls, daily_limit_reached, png_bytes):
@@ -202,8 +221,8 @@ def limit_roh(client, daily_limit_reached):
 
 # Die drei Fälle starten bei „Limit 1 über die API, heute 1 Anfrage" (= erreicht);
 # der dritte stellt das Limit vorher über die API auf 0. Erst der ROHWERT
-# entscheidet das Ergebnis. daily_limit_reached setzt danach auch den
-# Tageszähler zurück (inkl. der Buchung dieses Scans).
+# entscheidet das Ergebnis. Den Tageszähler (inkl. der Buchung dieses Scans)
+# legt tageszaehler_zurueck zurück, nicht daily_limit_reached (#153).
 
 
 def _tageszaehler_setzen(anfragen: int) -> None:
@@ -269,3 +288,75 @@ def test_scan_sperrt_mit_dem_rohwert_den_die_seite_anzeigt(client, gemini_calls,
     assert r.status_code == 200, r.text
     assert gemini_calls == [], f"Limit {limit} bei {limit} Anfragen heute: Gemini darf nicht laufen"
     assert r.json()["limit_erreicht"] is True
+
+
+class _Abbruch(BaseException):
+    """Wie KeyboardInterrupt/SystemExit: eine BaseException, keine Exception."""
+
+
+class _ClientPutWirft:
+    """Der echte PUT schreibt den Wert, DANACH scheitert die Antwort — sonst
+    bliebe der Rohwert auch ohne Zurücklegen gleich (#153 NA2)."""
+
+    def __init__(self, client):
+        self._client = client
+
+    def put(self, *a, **k):
+        assert self._client.put(*a, **k).status_code == 200
+        raise RuntimeError("PUT scheitert nach dem Schreiben")
+
+
+class _ClientPutStatus500(_ClientPutWirft):
+    def put(self, *a, **k):
+        assert self._client.put(*a, **k).status_code == 200
+
+        class _R:
+            status_code = 500
+        return _R()
+
+
+@pytest.mark.parametrize("roh", [None, "7"])
+@pytest.mark.parametrize("fall, erwartet", [
+    ("zaehler_wirft", RuntimeError),
+    ("zaehler_base_exception", _Abbruch),
+    ("put_wirft", RuntimeError),
+    ("put_status_500", AssertionError),
+])
+def test_aufbau_fehler_legt_den_rohwert_zurueck(client, tageszaehler_zurueck, roh, fall, erwartet):
+    # #153: Scheitert der Aufbau nach dem Merken des Rohwerts — im Zähler-Schritt
+    # oder im PUT selbst, auch mit einer BaseException —, räumt pytest nicht auf;
+    # die Fixture legt den Rohwert selbst zurück. Eigener MonkeyPatch-Kontext:
+    # monkeypatch.undo() nähme auch Fixture-Patches zurück.
+    import sys
+
+    from app.models.setting import AppSetting
+
+    def lesen():
+        db = SessionLocal()
+        try:
+            row = db.get(AppSetting, "gemini_daily_limit")
+            return row.value if row else None
+        finally:
+            db.close()
+
+    def kaputt():
+        raise (_Abbruch if fall == "zaehler_base_exception" else RuntimeError)("Aufbau scheitert")
+
+    vorher = lesen()
+    try:
+        _limit_roh_zurueck(roh)
+        assert lesen() == roh
+        if fall == "put_wirft":
+            gen = _limit_erreicht(_ClientPutWirft(client))
+        elif fall == "put_status_500":
+            gen = _limit_erreicht(_ClientPutStatus500(client))
+        else:
+            gen = _limit_erreicht(client)
+        with pytest.MonkeyPatch.context() as mp:
+            if fall.startswith("zaehler"):
+                mp.setattr(sys.modules[__name__], "_today", kaputt)
+            with pytest.raises(erwartet):
+                next(gen)
+        assert lesen() == roh, "Rohwert nach dem Aufbau-Fehler nicht zurückgelegt"
+    finally:
+        _limit_roh_zurueck(vorher)
