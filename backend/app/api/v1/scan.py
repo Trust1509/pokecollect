@@ -113,8 +113,10 @@ def gemini_tageslimit(db: Session) -> int:
 
 
 # #145 Punkt 4: Eine Buchung wartet höchstens so lange auf eine fremde Sperre der
-# Tageszeile (etwa einen langen Restore) und gibt dann auf, statt den Scan
-# unbegrenzt hängen zu lassen. Gewöhnliche Buchungen halten die Sperre nur
+# Tageszeile und gibt dann auf, statt den Scan unbegrenzt hängen zu lassen.
+# „Fremd“ heißt: eine andere Sitzung hält die Zeile, etwa psql oder ein zweiter
+# Prozess. Ein Restore im selben Prozess gehört nicht dazu — er lehnt während
+# eines laufenden Scans mit 409 ab. Gewöhnliche Buchungen halten die Sperre nur
 # Millisekunden.
 _SPERRFRIST = "2s"
 

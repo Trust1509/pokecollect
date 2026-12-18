@@ -5,7 +5,8 @@ scheitern. Ist das Limit erreicht, geht kein (weiterer) Versuch hinaus.
 
 Durch die echte Tür: POST /api/v1/scan mit dem ECHTEN `gemini.extract` und der
 echten Retry-Schleife; nur das Netz ist ein httpx.MockTransport, der jeden
-Versuch mitzählt, und das Warten zwischen den Versuchen ist auf 0 gesetzt.
+Versuch mitzählt, und das Warten zwischen den Versuchen ist auf 0 gesetzt
+(nur test_wiederholungen_zaehlen_einzeln wartet 2 × 0,1 s, siehe dort).
 Erfundene Testtage 2099-05-*, erfundener Key.
 """
 
@@ -17,7 +18,7 @@ import pytest
 import app.api.v1.scan as scan_api
 from app.database import SessionLocal
 from app.models.gemini_usage import GeminiUsage
-from app.services.scan import gemini, vlm
+from app.services.scan import gemini, rate_window, vlm
 from app.services.scan.rate_window import gemini_rate
 
 _OK = {"candidates": [{"content": {"parts": [{"text": "[]"}]}}],
@@ -91,10 +92,67 @@ def _scan(client, png_bytes):
     return r.json()
 
 
-def test_wiederholungen_zaehlen_einzeln(client, gemini_netz, png_bytes):
+def _uhr_steht(mp):
+    """Leert das 60-s-Fenster, hält die Uhr (rate_window._jetzt) an und legt nach
+    dem Test den vorherigen Inhalt von gemini_rate zurück."""
+    with gemini_rate._lock:
+        vorher = list(gemini_rate._events)
+        gemini_rate._events.clear()
+    t0 = rate_window._jetzt()
+    mp.setattr(rate_window, "_jetzt", lambda: t0)
+    try:
+        yield t0
+    finally:
+        with gemini_rate._lock:
+            gemini_rate._events.clear()
+            gemini_rate._events.extend(vorher)
+
+
+@pytest.fixture()
+def rate_uhr_steht(monkeypatch):
+    """Die Uhr des 60-s-Fensters steht still: Während des Scans fällt kein Eintrag
+    aus dem Fenster (#155). Liefert den festen Zeitpunkt. Das Fenster wird vorher
+    geleert: Das Aufräumen setzt zeitlich geordnete Einträge voraus, ein
+    nachträglich eingefügter alter Eintrag hinter neueren bliebe sonst
+    unbemerkt stehen. Nach dem Test steht der alte Inhalt wieder da."""
+    yield from _uhr_steht(monkeypatch)
+
+
+def test_uhr_steht_legt_das_fenster_zurueck():
+    with gemini_rate._lock:
+        vorher = list(gemini_rate._events)
+    gemini_rate.record(requests=2, tokens=5, now=rate_window._jetzt() - 1.0)  # erfunden
+    mit_eintrag = list(gemini_rate._events)
+    assert mit_eintrag != vorher
+    try:
+        with pytest.MonkeyPatch.context() as mp:
+            gen = _uhr_steht(mp)
+            next(gen)
+            assert list(gemini_rate._events) == [], "Fenster im Test leer"
+            gen.close()
+        assert list(gemini_rate._events) == mit_eintrag, "Vorzustand nicht zurückgelegt"
+    finally:
+        with gemini_rate._lock:
+            gemini_rate._events.clear()
+            gemini_rate._events.extend(vorher)
+
+
+@pytest.mark.parametrize("alter", [None, 59.9], ids=["leeres-fenster", "eintrag-59_9s-alt"])
+def test_wiederholungen_zaehlen_einzeln(client, gemini_netz, png_bytes, monkeypatch,
+                                        rate_uhr_steht, alter):
+    # #155: Ein 59,9 s alter Eintrag fiele bei laufender Uhr nach 0,1 s aus dem
+    # Fenster — der Scan wartet hier 2 × 0,1 s zwischen den Versuchen, die
+    # Differenz wäre dann 2 statt 3. Mit stehender Uhr ist sie in beiden
+    # Ausgangszuständen genau (3, 11).
     einrichten, z = gemini_netz
     einrichten("2099-05-01", (3, 0), 0, [httpx.Response(429), httpx.Response(503), httpx.Response(200, json=_OK)])
+    monkeypatch.setattr(gemini, "_post_mit_retry",
+                        functools.partial(vlm.post_with_retry, backoffs=(0.1, 0.1, 0.1)))
+    if alter is not None:
+        gemini_rate.record(requests=1, tokens=0, now=rate_uhr_steht - alter)
     rpm_vorher, tpm_vorher = gemini_rate.snapshot()
+    if alter is not None:
+        assert rpm_vorher >= 1, "der alte Eintrag steht im Fenster"
     body = _scan(client, png_bytes)
     assert z["gesendet"] == 3
     assert body["engine"] == "gemini"

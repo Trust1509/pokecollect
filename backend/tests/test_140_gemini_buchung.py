@@ -406,9 +406,10 @@ def test_sperrfrist_bleibt_nicht_an_den_pool_verbindungen_haengen(client):
 
 
 def test_buchung_wartet_nur_begrenzt_auf_eine_fremde_sperre(client, caplog):
-    # #145 Punkt 4: A hält die Tageszeile gesperrt (wie ein langer Restore). Die
-    # Buchung gibt nach der Sperrfrist (2 s) auf, statt unbegrenzt zu warten; der
-    # Versuch wird dann NICHT gesendet (NA1), mit Warnung.
+    # #145 Punkt 4: A hält die Tageszeile gesperrt (wie eine fremde Sitzung, etwa
+    # psql oder ein zweiter Prozess). Die Buchung gibt nach der Sperrfrist (2 s)
+    # auf, statt unbegrenzt zu warten; der Versuch wird dann NICHT gesendet (NA1),
+    # mit Warnung.
     tag = "2099-03-17"
     _tag_aufraeumen(tag)
     caplog.set_level(logging.DEBUG, logger=scan_api.log.name)
@@ -441,9 +442,11 @@ def test_buchung_wartet_nur_begrenzt_auf_eine_fremde_sperre(client, caplog):
         t.join(timeout=7)
         assert not t.is_alive(), "Buchung wartet zu lange auf die fremde Sperre"
         assert ergebnis == ["zaehlung_fehler", "fertig"]
-        # NA2 (Blindprüfer): die Sperrfrist selbst festhalten — 2 s, nicht „irgendwas
-        # unter 3,5 s". Untergrenze: sie wartet wirklich; Obergrenze: nicht 3 s.
-        assert 1.5 <= dauer[0] < 2.8, f"Sperrfrist {dauer[0]:.2f} s statt 2 s"
+        # NA2 (Blindprüfer) + #155: die Sperrfrist selbst festhalten — 2 s, nicht
+        # „irgendwas unter 3,5 s". lock_timeout löst nie vor der Frist aus, darum
+        # genügt unten ein Abstand von nur 0,05 s (gemessen 2,01 s); oben 0,5 s
+        # Luft für Last. Mutanten ab 2,5 s und unter 1,95 s (z. B. 1900 ms) fallen heraus.
+        assert 1.95 <= dauer[0] < 2.5, f"Sperrfrist {dauer[0]:.2f} s statt 2 s"
         w = _warnungen(caplog)
         assert len(w) == 2 and all("SQLSTATE 55P03" in x.getMessage() for x in w), caplog.records
         if a is not None:
