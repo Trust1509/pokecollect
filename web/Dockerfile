@@ -4,7 +4,9 @@ WORKDIR /app
 
 # package-lock.json ist committed (im Node-Container erzeugt) → npm ci = reproduzierbar
 COPY package.json package-lock.json ./
-RUN npm ci --no-audit --no-fund
+# #151: --ignore-scripts — kein Paket führt beim Installieren fremden Code aus
+# (Liste der Pakete mit Installationsskript und Begründung: Commit-Nachricht).
+RUN npm ci --ignore-scripts --no-audit --no-fund
 
 ARG NEXT_PUBLIC_API_URL=http://localhost:3010
 ENV NEXT_PUBLIC_API_URL=$NEXT_PUBLIC_API_URL

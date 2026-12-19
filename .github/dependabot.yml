@@ -40,12 +40,28 @@ updates:
     directory: "/"
     schedule:
       interval: "monthly"
+    # #151: Wartefrist für Versions-Updates, damit ein frisch veröffentlichtes
+    # (womöglich gekapertes) Paket nicht sofort als PR ankommt. Sicherheits-
+    # Updates sind ausgenommen. Quelle: Dependabot-Optionen-Referenz
+    # https://docs.github.com/en/code-security/dependabot/working-with-dependabot/dependabot-options-reference
+    # („cooldown“: nur für Versions-, nicht für Sicherheits-Updates; Standard
+    # ohne Angabe 3 Tage). Gelesen am 18.12.2026.
+    cooldown:
+      default-days: 7
     # SHA-gepinnte Actions: Dependabot aktualisiert Pin UND Versions-Kommentar.
     open-pull-requests-limit: 1
   - package-ecosystem: "pip"
     directory: "/backend"
     schedule:
       interval: "monthly"
+    # #151: Wartefrist für Versions-Updates, damit ein frisch veröffentlichtes
+    # (womöglich gekapertes) Paket nicht sofort als PR ankommt. Sicherheits-
+    # Updates sind ausgenommen. Quelle: Dependabot-Optionen-Referenz
+    # https://docs.github.com/en/code-security/dependabot/working-with-dependabot/dependabot-options-reference
+    # („cooldown“: nur für Versions-, nicht für Sicherheits-Updates; Standard
+    # ohne Angabe 3 Tage). Gelesen am 18.12.2026.
+    cooldown:
+      default-days: 7
     # #146/#144: opentelemetry-api steht ausdrücklich in requirements.in. 1.46.0
     # brach am 04.12.2026 jeden Request (fastapi/telemetry); die Version wird
     # zusammen mit fastapi von Hand angehoben, nicht per PR. ACHTUNG: `ignore`
@@ -67,6 +83,14 @@ updates:
     directory: "/web"
     schedule:
       interval: "monthly"
+    # #151: Wartefrist für Versions-Updates, damit ein frisch veröffentlichtes
+    # (womöglich gekapertes) Paket nicht sofort als PR ankommt. Sicherheits-
+    # Updates sind ausgenommen. Quelle: Dependabot-Optionen-Referenz
+    # https://docs.github.com/en/code-security/dependabot/working-with-dependabot/dependabot-options-reference
+    # („cooldown“: nur für Versions-, nicht für Sicherheits-Updates; Standard
+    # ohne Angabe 3 Tage). Gelesen am 18.12.2026.
+    cooldown:
+      default-days: 7
     groups:
       npm-monatlich:
         patterns: ["*"]

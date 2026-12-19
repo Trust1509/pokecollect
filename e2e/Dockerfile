@@ -9,7 +9,8 @@ WORKDIR /e2e
 COPY package.json package-lock.json ./
 # Browser sind im Image, der Post-Install-Download wäre reine Verschwendung.
 ENV PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1
-RUN npm ci --no-audit --no-fund
+# #151: --ignore-scripts — kein Paket führt beim Installieren fremden Code aus.
+RUN npm ci --ignore-scripts --no-audit --no-fund
 
 COPY playwright.config.ts ./
 COPY tests/ ./tests/

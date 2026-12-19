@@ -176,7 +176,7 @@ jobs:
           cache: npm
           cache-dependency-path: web/package-lock.json
       - name: Abhängigkeiten installieren
-        run: npm ci
+        run: npm ci --ignore-scripts
       - name: Typecheck
         run: npx tsc --noEmit
       - name: Lint

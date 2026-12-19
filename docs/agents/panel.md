@@ -32,6 +32,14 @@ anderes, niemand konnte es ohne Nachschlagen lesen):
 Die Überschriften im Panel-Kommentar bleiben nummeriert (`Stimme 1 —
 Blindprüfer`), damit ältere Kommentare vergleichbar bleiben.
 
+**Bei FREMDEN Beiträgen (externer PR, zugelieferter Zweig) bekommen Blindprüfer
+und Gegenprüfer nur Read, Grep und Glob — kein Bash** (#151). Ihr Auftrag liest
+den Diff und das Repo; was ausgeführt werden muss (Tests, Bau, eine Sonde),
+startet der Arbiter selbst über `scripts/fremd-pruefen.sh`, das fremden Code
+nur abgeschottet baut und ausführt. Grund: Ein Prüfer mit Shell führt den
+Beitrag auf dem Rechner des Owners aus — ein Installationsskript, ein Test oder
+ein Hook im fremden Zweig läuft dann mit den Rechten der Sitzung.
+
 **Stimme 1 — Blindprüfer.** Ein *frischer* Reviewer-Subagent, der **nur den
 Diff und das Repo** bekommt: nicht den Bau-Brief, nicht den Bericht des Bauers,
 nicht die Diskussion. Er darf Sonden fahren (Tests, eigene Messungen), aber nichts
