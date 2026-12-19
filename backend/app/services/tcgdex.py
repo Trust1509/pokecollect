@@ -16,13 +16,14 @@ Eigenimplementierung (MIT). Kein Code aus Drittprojekten übernommen.
 from __future__ import annotations
 
 import logging
+import unicodedata
 from typing import Any, Optional
 from urllib.parse import urlparse
 
 import httpx
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
-from app.services.zahlen import int4_aus_fremddaten
+from app.services.zahlen import int4_aus_fremddaten, text_aus_fremddaten
 
 log = logging.getLogger(__name__)
 
@@ -61,22 +62,27 @@ DEFAULT_TIMEOUT = 10.0
 # ── Pydantic-Modelle (nur relevante Felder, extra=ignore) ────────────────────
 
 class CardMarketPricing(BaseModel):
+    # #156 NA1: ALLE Felder roh (Any), nicht pydantic-lax als float — sonst nähme
+    # das Modell `true` als 1.0 und "2.5" als Zahl an, und ein Wert wie "abc"
+    # ließe die ganze Karte scheitern. Geprüft wird erst beim Lesen
+    # (catalog.catalog_prices, pricing.pick_cardmarket_price) über
+    # zahlen.preis_aus_fremddaten; `updated` über zeitstempel_aus_fremddaten.
     model_config = {"extra": "ignore", "populate_by_name": True}
 
-    unit: Optional[str] = None
-    updated: Optional[str] = None
-    avg: Optional[float] = None
-    low: Optional[float] = None
-    trend: Optional[float] = None
-    avg1: Optional[float] = None
-    avg7: Optional[float] = None
-    avg30: Optional[float] = None
-    avg_holo: Optional[float] = Field(default=None, alias="avg-holo")
-    low_holo: Optional[float] = Field(default=None, alias="low-holo")
-    trend_holo: Optional[float] = Field(default=None, alias="trend-holo")
-    avg1_holo: Optional[float] = Field(default=None, alias="avg1-holo")
-    avg7_holo: Optional[float] = Field(default=None, alias="avg7-holo")
-    avg30_holo: Optional[float] = Field(default=None, alias="avg30-holo")
+    unit: Any = None
+    updated: Any = None
+    avg: Any = None
+    low: Any = None
+    trend: Any = None
+    avg1: Any = None
+    avg7: Any = None
+    avg30: Any = None
+    avg_holo: Any = Field(default=None, alias="avg-holo")
+    low_holo: Any = Field(default=None, alias="low-holo")
+    trend_holo: Any = Field(default=None, alias="trend-holo")
+    avg1_holo: Any = Field(default=None, alias="avg1-holo")
+    avg7_holo: Any = Field(default=None, alias="avg7-holo")
+    avg30_holo: Any = Field(default=None, alias="avg30-holo")
 
 
 class Pricing(BaseModel):
@@ -86,6 +92,16 @@ class Pricing(BaseModel):
     # reverse-holofoil:{…}}) und für viele JP-Karten leer — als Rohdict führen und
     # in catalog.catalog_prices robust auslesen (Epic #41, Preis-Anzeige im Katalog).
     tcgplayer: Optional[dict] = None
+
+    @field_validator("cardmarket", mode="before")
+    @classmethod
+    def _cardmarket_objekt_oder_none(cls, v):
+        return v if isinstance(v, (dict, CardMarketPricing)) else None
+
+    @field_validator("tcgplayer", mode="before")
+    @classmethod
+    def _tcgplayer_objekt_oder_none(cls, v):
+        return v if isinstance(v, dict) else None
 
 
 class Variants(BaseModel):
@@ -100,6 +116,16 @@ class CardCount(BaseModel):
     model_config = {"extra": "ignore"}
     official: Optional[int] = None
     total: Optional[int] = None
+
+    @field_validator("official", "total", mode="before")
+    @classmethod
+    def _int4_oder_none(cls, v):
+        # #156: pydantic-lax nähme `true` und `12.0` als Ganzzahl an, und ein
+        # Wert, der gar keine Zahl ist, ließe die ganze Karte scheitern. Die
+        # strenge Fremddaten-Prüfung (#137) entscheidet: sonst None — auch Text mit
+        # Leerzeichen („ 12 ", ganzzahl_aus_text liest nur reine Ziffern), Kommazahlen
+        # und Wahrheitswerte; Text aus ASCII-Ziffern („117") wird weiter gelesen.
+        return int4_aus_fremddaten(v)
 
 
 class SetRef(BaseModel):
@@ -122,7 +148,12 @@ class TcgdexCard(BaseModel):
     category: Optional[str] = None
     rarity: Optional[str] = None
     illustrator: Optional[str] = None
-    dexId: Optional[list[int]] = None
+    dexId: Optional[list[Any]] = None   # roh; `dex_id` prüft (#156: nicht lax als int lesen)
+
+    @field_validator("dexId", mode="before")
+    @classmethod
+    def _dexid_liste_oder_none(cls, v):
+        return v if isinstance(v, list) else None
     set: Optional[SetRef] = None
     variants: Optional[Variants] = None
     pricing: Optional[Pricing] = None
@@ -147,10 +178,34 @@ class TcgdexSetBrief(BaseModel):
 
 # ── Bild-URL-Helfer ──────────────────────────────────────────────────────────
 
+def serie_pruefen(detail) -> tuple[Optional[str], bool]:
+    """
+    `serie.id` eines Set-Details (#156 NA3): (id, kaputt). Fehlt die Serie ganz, ist
+    es (None, False). Ist sie da, aber keine brauchbare Zeichenkette (Liste, Objekt,
+    Steuerzeichen), ist es (None, True) — das Set lässt sich dann nicht sicher als
+    „Pocket" (digital) ausschließen und wird übersprungen (fail-closed). Vorher wurde
+    die rohe Id als Schlüssel (`in EXCLUDED_SERIES`) benutzt: unhashbar → TypeError
+    kippte den ganzen Sync.
+    """
+    serie = detail.get("serie") if isinstance(detail, dict) else None
+    if not isinstance(serie, dict) or serie.get("id") is None:
+        return None, False
+    sid = text_aus_fremddaten(serie.get("id"), 100)
+    return (sid, False) if sid else (None, True)
+
+
+def serie_ausgeschlossen(detail) -> bool:
+    """True, wenn das Set zu einer ausgeschlossenen Serie gehört ODER seine Serie kaputt ist."""
+    sid, kaputt = serie_pruefen(detail)
+    return kaputt or sid in EXCLUDED_SERIES
+
+
 def is_allowed_image_url(url: Optional[str]) -> bool:
     """True nur für https-URLs auf einem erlaubten Bild-Host."""
-    if not url:
+    if not url or not isinstance(url, str):
         return False
+    if any(unicodedata.category(c) in ("Cc", "Cs") for c in url):
+        return False  # #156 NA1: Steuerzeichen (NUL …) sprengen den Schreibvorgang
     try:
         p = urlparse(url)
     except Exception:
@@ -224,7 +279,13 @@ async def get_card_by_set(set_id: str, local_id: str, lang: str = "en") -> Optio
         data = await _get_json(client, f"/sets/{set_id}/{local_id}")
     if not isinstance(data, dict):
         return None
-    return TcgdexCard.model_validate(data)
+    try:
+        return TcgdexCard.model_validate(data)
+    except Exception as exc:  # noqa: BLE001 — #156 NA2 (R1): ein falsch typisiertes Feld
+        # macht diese Karte unbrauchbar (None = nicht auffindbar), nicht den Preislauf
+        # der Nachbarn: `pricing.refresh_prices_for_cards` rollte sonst ALLES zurück.
+        log.warning("TCGdex-Karte %s/%s (%s) unbrauchbar: %.200r", set_id, local_id, lang, exc)
+        return None
 
 
 async def fetch_card_by_set_multilang(

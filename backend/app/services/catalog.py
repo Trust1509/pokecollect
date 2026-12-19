@@ -31,7 +31,10 @@ from app.services.card_creation import create_owned_card
 from app.services.collection_slots import next_free_position
 from app.services.scan.resolver import _map_rarity
 from app.services.settings import get_setting
-from app.services.zahlen import INT4_MAX, ganzzahl_aus_text, int4_aus_fremddaten
+from app.services.zahlen import (
+    INT4_MAX, ganzzahl_aus_text, int4_aus_fremddaten, ist_nullpreis, preis_aus_fremddaten,
+    text_aus_fremddaten, zeitstempel_aus_fremddaten,
+)
 
 log = logging.getLogger(__name__)
 
@@ -52,18 +55,25 @@ def _num(local_id: Optional[str]) -> Optional[int]:
 
 
 def _apply_full(row: TcgdexCatalog, tc) -> None:
-    row.dex_id = tc.dex_id
-    row.rarity = tc.rarity
-    row.illustrator = tc.illustrator
-    row.category = tc.category
+    # #156 NA1: Fremdtexte mit Steuerzeichen (NUL …) sprengen den Schub-Commit.
+    # NA3: ein vorhandener, aber kaputter Wert überschreibt den guten alten NICHT
+    # (kaputt ≠ fehlt); fehlt er in der Quelle ganz, wird wie bisher geleert.
+    if tc.dex_id is not None or not tc.dexId:
+        row.dex_id = tc.dex_id
+    for feld in ("rarity", "illustrator", "category"):
+        roh = getattr(tc, feld)
+        neu = text_aus_fremddaten(roh)
+        if neu is not None or roh is None:
+            setattr(row, feld, neu)
     if tc.variants:
         row.variants_normal = tc.variants.normal
         row.variants_reverse = tc.variants.reverse
         row.variants_holo = tc.variants.holo
         row.variants_firstedition = tc.variants.firstEdition
-    if not row.image and tc.image:
-        row.image = tc.image
-        row.image_url = tcgdex.image_url(tc.image)
+    bild = text_aus_fremddaten(tc.image)
+    if not row.image and bild:
+        row.image = bild
+        row.image_url = tcgdex.image_url(bild)
         row.image_source = None  # TCGdex übernimmt → evtl. „tcgplayer"-Fallback-Label räumen (#41)
         # #43: image_pfad (lokaler Bild-Cache) bleibt hier bewusst UNANGETASTET —
         # nur der Nachtlauf-Cache-Schritt/On-demand-Task (services/catalog_images.py)
@@ -78,7 +88,14 @@ def _apply_full(row: TcgdexCatalog, tc) -> None:
     if pr["eur"] is not None:
         row.price_eur = pr["eur"]
         row.price_eur_updated = pr["eur_updated"]
-    if pr["usd"] is not None:
+    # #156 NA2 (R4): Der Stempel `price_usd_updated` gilt für ALLE $-Spalten. Diese
+    # Quelle kennt nur den Basispreis — stünden daneben Varianten-Preise (aus dem
+    # TCGplayer-Abgleich), hielte ein frischer Stempel sie für aktuell. Dann
+    # schreibt dieser Weg KEINEN $-Wert und keinen Stempel; der Abgleich
+    # (fill_region_from_tcgplayer) schreibt alle Spalten im selben Zug.
+    usd_varianten = any(getattr(row, c) is not None for c in (
+        "price_usd_holo", "price_usd_reverse", "price_usd_pokeball", "price_usd_masterball"))
+    if pr["usd"] is not None and not usd_varianten:
         row.price_usd = pr["usd"]
         row.price_usd_updated = pr["usd_updated"]
     # #66 (Panel-Fund WICHTIG 3): price_eur_checked IMMER mitsetzen, wenn wir
@@ -89,11 +106,30 @@ def _apply_full(row: TcgdexCatalog, tc) -> None:
     row.price_eur_checked = datetime.utcnow()
 
 
+def _preis_mit_ausweich(was: str, eigen, ausweich) -> Optional[float]:
+    """
+    Preis aus `eigen`; nur wenn `eigen` in der Quelle FEHLT (None oder ein
+    Nullpreis), gilt `ausweich` (z. B. `avg` → `avg-holo`). Ist `eigen` KAPUTT
+    (Text, bool, NaN, negativ, zu groß), kommt `None` — der Ausweichwert ist ein
+    anderes Produkt und darf einen kaputten Wert nicht ersetzen (#156 NA2 R4).
+    """
+    if eigen is None or ist_nullpreis(eigen):
+        eigen = ausweich
+        if eigen is None or ist_nullpreis(eigen):
+            return None
+    return preis_aus_fremddaten(eigen, was)
+
+
 def catalog_prices(pricing) -> dict:
     """Repräsentative Preise aus TCGdex-Pricing für die Katalog-Detailanzeige:
     Cardmarket € (avg/low/trend) + TCGplayer $ (marketPrice der Normal-Variante,
     sonst der ersten Variante mit Marktpreis). Fehlende Werte → None (für viele
-    JP-Karten ist $ leer). Rein, netzfrei (Epic #41 Preis-Anzeige)."""
+    JP-Karten ist $ leer). Rein, netzfrei (Epic #41 Preis-Anzeige).
+
+    #156: jeder Preis läuft durch `preis_aus_fremddaten`. Ausgewichen wird nur bei
+    FEHLENDEM Wert, nie bei kaputtem (NA2). Der $-Preis gilt nur zusammen mit einem
+    plausiblen Datenstand: ist `updated` da, aber unbrauchbar (Zukunft,
+    unlesbar), fällt der Preis weg — der Stempel entscheidet über „frisch"."""
     out = {"eur": None, "eur_low": None, "eur_trend": None, "eur_updated": None,
            "usd": None, "usd_updated": None}
     if not pricing:
@@ -102,20 +138,38 @@ def catalog_prices(pricing) -> dict:
     if cm:
         # Holo-only-Karten führen avg/low/trend nicht (nur avg-holo/…) → darauf
         # zurückfallen, sonst zeigt eine Holo-Karte trotz Preis kein € (Panel-Fund).
-        out["eur"] = cm.avg if cm.avg is not None else cm.avg_holo
-        out["eur_low"] = cm.low if cm.low is not None else cm.low_holo
-        out["eur_trend"] = cm.trend if cm.trend is not None else cm.trend_holo
-        out["eur_updated"] = cm.updated
+        out["eur"] = _preis_mit_ausweich("cardmarket avg", cm.avg, cm.avg_holo)
+        out["eur_low"] = _preis_mit_ausweich("cardmarket low", cm.low, cm.low_holo)
+        out["eur_trend"] = _preis_mit_ausweich("cardmarket trend", cm.trend, cm.trend_holo)
+        out["eur_updated"] = zeitstempel_aus_fremddaten(cm.updated)
     tp = getattr(pricing, "tcgplayer", None)
     if isinstance(tp, dict):
-        chosen = tp.get("normal") if isinstance(tp.get("normal"), dict) else None
-        if not (chosen and chosen.get("marketPrice") is not None):
-            chosen = next((v for v in tp.values()
-                           if isinstance(v, dict) and v.get("marketPrice") is not None), None)
-        if chosen:
-            out["usd"] = chosen.get("marketPrice")
-            out["usd_updated"] = tp.get("updated")
+        def _hat_preis(v):
+            return isinstance(v, dict) and v.get("marketPrice") is not None \
+                and not ist_nullpreis(v.get("marketPrice"))
+
+        normal = tp.get("normal")
+        normal_kaputt = normal is not None and not isinstance(normal, dict)   # NA3: kein Objekt
+        chosen = normal if _hat_preis(normal) else next(
+            (v for k, v in tp.items() if k != "normal" and _hat_preis(v)), None)
+        if normal_kaputt:
+            log.warning("TCGplayer `normal` ist kein Objekt (%.50r) – kein Ausweichen auf eine Variante.", normal)
+            chosen = None   # kaputt ≠ fehlt: der Normalpreis bleibt unbekannt, der $-Stand unverändert
+        if chosen is not None:
+            usd = preis_aus_fremddaten(chosen.get("marketPrice"), "tcgplayer marketPrice")
+            stand = zeitstempel_aus_fremddaten(tp.get("updated"))
+            if usd is not None and tp.get("updated") is not None and stand is None:
+                log.warning("TCGplayer-Datenstand unplausibel (%.50r) – $-Preis verworfen.", tp.get("updated"))
+                usd = None
+            if usd is not None:
+                out["usd"] = usd
+                out["usd_updated"] = stand
     return out
+
+
+def _liste_von_objekten(wert) -> list[dict]:
+    """Die Objekte einer Fremd-Liste; alles andere (kein Array, Nicht-Objekte) fällt weg (#156 NA2)."""
+    return [x for x in wert if isinstance(x, dict)] if isinstance(wert, list) else []
 
 
 async def sync_catalog(db: Session) -> dict:
@@ -123,7 +177,7 @@ async def sync_catalog(db: Session) -> dict:
     en_sets = await tcgdex.get_sets("en")
     if not en_sets:
         return {"error": "no_data"}
-    set_ids = [s.id for s in en_sets]
+    set_ids = [s.id for s in en_sets if text_aus_fremddaten(s.id, 100)]   # #156 NA2: set.id mit Steuerzeichen fällt weg
 
     set_meta = {r.set_id: (r.code, r.name) for r in db.scalars(select(PokemonSet)).all() if r.set_id}
 
@@ -131,25 +185,42 @@ async def sync_catalog(db: Session) -> dict:
     results: dict[str, dict] = {}
 
     async def one(sid: str):
-        async with sem:
-            en_d = await tcgdex.get_set(sid, "en")
-            de_d = await tcgdex.get_set(sid, "de")
-        results[sid] = {"en": en_d or {}, "de": de_d or {}}
+        # #156 NA2 (R1): der Abruf EINES Sets darf nicht über `gather` alle abbrechen.
+        try:
+            async with sem:
+                en_d = await tcgdex.get_set(sid, "en")
+                de_d = await tcgdex.get_set(sid, "de")
+        except Exception as exc:  # noqa: BLE001
+            log.warning("Katalog-Sync: Set %r nicht abrufbar: %r", sid, exc)
+            return
+        # #156 NA2: nur Objekte; alles andere zählt als „keine Details".
+        results[sid] = {"en": en_d if isinstance(en_d, dict) else {},
+                        "de": de_d if isinstance(de_d, dict) else {}}
 
     await asyncio.gather(*(one(sid) for sid in set_ids))
 
     # Pokémon TCG Pocket (serie 'tcgp') nicht indizieren – rein digitale Karten.
+    # #156 NA3: `serie.id` ist Fremdwert — als Schlüssel erst nach der Typprüfung; ein
+    # Set mit kaputter Serie wird übersprungen (fail-closed) statt den Sync zu kippen.
     excluded = {
         sid for sid in set_ids
-        if isinstance(results.get(sid, {}).get("en", {}).get("serie"), dict)
-        and results[sid]["en"]["serie"].get("id") in tcgdex.EXCLUDED_SERIES
+        if sid in results and tcgdex.serie_ausgeschlossen(results[sid]["en"])
+    }
+
+    # Aufräumen nur, was SICHER zu einer ausgeschlossenen Serie gehört. Ein Set mit
+    # kaputter Serie wird oben übersprungen, seine bestehenden Zeilen bleiben unberührt
+    # (Überspringen ≠ Löschen; sonst löscht ein einziger kaputter Fremdwert alle
+    # Katalogzeilen eines echten Sets samt Preisen — Panel nach NA3).
+    sicher_pocket = {
+        sid for sid in excluded
+        if tcgdex.serie_pruefen(results[sid]["en"])[0] in tcgdex.EXCLUDED_SERIES
     }
 
     created = updated = 0
-    if excluded:
+    if sicher_pocket:
         # Früher evtl. indizierte Pocket-Karten entfernen (Self-Healing).
         db.query(TcgdexCatalog).filter(
-            TcgdexCatalog.set_id.in_(excluded)
+            TcgdexCatalog.set_id.in_(sicher_pocket)
         ).delete(synchronize_session=False)
     existing = {r.card_id: r for r in db.scalars(select(TcgdexCatalog)).all()}
     for sid in set_ids:
@@ -157,39 +228,57 @@ async def sync_catalog(db: Session) -> dict:
             continue  # Pocket-Set überspringen
         res = results.get(sid, {})
         en_d, de_d = res.get("en", {}), res.get("de", {})
-        de_cards = {c.get("id"): c for c in (de_d.get("cards") or [])}
+        de_cards = {k: c for c in _liste_von_objekten(de_d.get("cards"))
+                    if (k := text_aus_fremddaten(c.get("id"), 100))}   # NA3: nur prüfbare Ids als Schlüssel
         code, sname = set_meta.get(sid, (None, None))
-        for c in (en_d.get("cards") or []):
-            cid = c.get("id")
+        for c in _liste_von_objekten(en_d.get("cards")):
+            # #156 NA2 (R1/R5): Schlüssel und Texte laufen an JEDER Schreibstelle durch
+            # dieselbe Prüfung; ein Wert mit Steuerzeichen zählt als fehlend, eine Karte
+            # ohne brauchbare Kennung fällt weg. Je Karte ein Savepoint.
+            cid = text_aus_fremddaten(c.get("id"), 100)
             if not cid:
                 continue
             dec = de_cards.get(cid, {})
-            name_en = c.get("name")
-            name_de = dec.get("name") or name_en
-            image = dec.get("image") or c.get("image")
-            local_id = c.get("localId") or dec.get("localId")
-            row = existing.get(cid)
-            if not row:
-                row = TcgdexCatalog(card_id=cid)
-                db.add(row)
-                existing[cid] = row
+            name_en = text_aus_fremddaten(c.get("name"))
+            name_de = text_aus_fremddaten(dec.get("name")) or name_en
+            image = text_aus_fremddaten(dec.get("image")) or text_aus_fremddaten(c.get("image"))
+            local_id = text_aus_fremddaten(c.get("localId"), 50) or text_aus_fremddaten(dec.get("localId"), 50)
+            neu_k = existing.get(cid) is None
+            try:
+                with db.begin_nested():
+                    row = existing.get(cid)
+                    if row is None:
+                        row = TcgdexCatalog(card_id=cid)
+                        db.add(row)
+                    row.region = "west"      # EN+DE = dieselbe Karte
+                    row.set_id = sid
+                    row.set_code = code
+                    row.set_name = sname
+                    # Ein Wert, den die Quelle liefert, der aber unbrauchbar ist (NUL …),
+                    # überschreibt den guten alten NICHT (NA2); fehlt er ganz, wird wie
+                    # bisher geleert.
+                    if local_id is not None or (c.get("localId") is None and dec.get("localId") is None):
+                        row.local_id = local_id
+                        row.local_id_num = _num(local_id)
+                    if name_de is not None or (c.get("name") is None and dec.get("name") is None):
+                        row.name = name_de
+                    if name_en is not None or c.get("name") is None:
+                        row.name_en = name_en
+                    if image:
+                        row.image = image
+                        row.image_url = tcgdex.image_url(image)
+                        row.image_source = None  # TCGdex übernimmt → „tcgplayer"-Fallback-Label räumen (#41)
+                        # #43: image_pfad (lokaler Bild-Cache) bewusst unangetastet — siehe
+                        # Kommentar bei _apply_full() weiter oben.
+                    db.flush()
+            except Exception as exc:  # noqa: BLE001 — eine Karte darf den Katalog-Sync nicht kippen
+                log.warning("Katalog-Sync: Karte %r fällt weg: %r", cid, exc)
+                continue
+            existing[cid] = row
+            if neu_k:
                 created += 1
             else:
                 updated += 1
-            row.region = "west"      # EN+DE = dieselbe Karte
-            row.set_id = sid
-            row.set_code = code
-            row.set_name = sname
-            row.local_id = local_id
-            row.local_id_num = _num(local_id)
-            row.name = name_de
-            row.name_en = name_en
-            if image:
-                row.image = image
-                row.image_url = tcgdex.image_url(image)
-                row.image_source = None  # TCGdex übernimmt → „tcgplayer"-Fallback-Label räumen (#41)
-                # #43: image_pfad (lokaler Bild-Cache) bewusst unangetastet — siehe
-                # Kommentar bei _apply_full() weiter oben.
         db.commit()  # je Set committen (kleinere Transaktionen)
 
     # Nicht-westliche Regionen (JP …) additiv indizieren — eigene Karten.
@@ -233,29 +322,34 @@ async def _index_region_cards(
     details: dict[str, dict] = {}
 
     async def one(sid: str):
-        async with sem:
-            d = await tcgdex.get_set(sid, region)
+        try:
+            async with sem:
+                d = await tcgdex.get_set(sid, region)
+        except Exception as exc:  # noqa: BLE001 — #156 NA2 (R1)
+            log.warning("Katalog-Sync %s: Set %r nicht abrufbar: %r", region, sid, exc)
+            return
         if isinstance(d, dict):
             details[sid] = d
 
-    await asyncio.gather(*(one(s.id) for s in sets if s.id))
+    await asyncio.gather(*(one(s.id) for s in sets if text_aus_fremddaten(s.id, 100)))
 
     created = updated = 0
     for s in sets:
-        sid = s.id
+        sid = text_aus_fremddaten(s.id, 100)
+        if not sid:
+            continue
         d = details.get(sid)
         if not d:
             continue  # fail-closed: ohne Details nicht halb indizieren
-        serie = d["serie"].get("id") if isinstance(d.get("serie"), dict) else None
-        if serie in tcgdex.EXCLUDED_SERIES:
-            continue
+        if tcgdex.serie_ausgeschlossen(d):
+            continue   # Pocket (digital) oder kaputte Serie-Id: fail-closed (NA3)
         code, sname = set_meta.get(sid, (None, None))
-        for c in (d.get("cards") or []):
-            cid = c.get("id")
+        for c in _liste_von_objekten(d.get("cards")):
+            cid = text_aus_fremddaten(c.get("id"), 100)
             if not cid:
                 continue
-            local_id = c.get("localId")
-            image = c.get("image")
+            local_id = text_aus_fremddaten(c.get("localId"), 50)
+            image = text_aus_fremddaten(c.get("image"))
             row = existing.get(cid)
             if row is not None and row.region != region:
                 # Karte gehört bereits einer anderen Region — sprachübergreifend
@@ -264,26 +358,37 @@ async def _index_region_cards(
                 # sie bleibt „west" (EN/DE), sonst ginge die westliche Zuordnung
                 # verloren. JP-EXKLUSIVE Sets haben eigene card_ids → unberührt.
                 continue
-            if not row:
-                row = TcgdexCatalog(card_id=cid)
-                db.add(row)
-                existing[cid] = row
+            neu_k = row is None
+            try:
+                with db.begin_nested():
+                    if row is None:
+                        row = TcgdexCatalog(card_id=cid)
+                        db.add(row)
+                    row.region = region
+                    row.set_id = sid
+                    row.set_code = code
+                    row.set_name = sname
+                    if local_id is not None or c.get("localId") is None:   # kaputt ≠ fehlt (NA2)
+                        row.local_id = local_id
+                        row.local_id_num = _num(local_id)
+                    name_r = text_aus_fremddaten(c.get("name"))   # Regionssprache (z. B. JA)
+                    if name_r is not None or c.get("name") is None:
+                        row.name = name_r
+                    if image:
+                        row.image = image
+                        row.image_url = tcgdex.image_url(image)
+                        row.image_source = None  # TCGdex übernimmt → „tcgplayer"-Fallback-Label räumen (#41)
+                        # #43: image_pfad (lokaler Bild-Cache) bewusst unangetastet — siehe
+                        # Kommentar bei _apply_full() weiter oben.
+                    db.flush()
+            except Exception as exc:  # noqa: BLE001 — eine Karte darf den Katalog-Sync nicht kippen
+                log.warning("Katalog-Sync %s: Karte %r fällt weg: %r", region, cid, exc)
+                continue
+            existing[cid] = row
+            if neu_k:
                 created += 1
             else:
                 updated += 1
-            row.region = region
-            row.set_id = sid
-            row.set_code = code
-            row.set_name = sname
-            row.local_id = local_id
-            row.local_id_num = _num(local_id)
-            row.name = c.get("name")   # Regionssprache (z. B. JA)
-            if image:
-                row.image = image
-                row.image_url = tcgdex.image_url(image)
-                row.image_source = None  # TCGdex übernimmt → „tcgplayer"-Fallback-Label räumen (#41)
-                # #43: image_pfad (lokaler Bild-Cache) bewusst unangetastet — siehe
-                # Kommentar bei _apply_full() weiter oben.
         db.commit()
     return created, updated
 
@@ -437,26 +542,38 @@ async def fill_region_from_tcgplayer(db: Session, region: str = "ja") -> dict:
             num_to_slots: dict[str, dict[str, dict]] = {}
             sealed_products: list[dict] = []
             for p in products:
-                num = tcgcsv.product_number(p)
-                if not num:
-                    # NUR echte Sealed (Number-Feld fehlt ganz) — Karten mit
-                    # nicht-numerischer Nummer (TG01/…, SVP001) sind KEINE
-                    # Sealed-Produkte (Panel-Fund #46).
-                    if (tcgcsv.is_sealed_product(p)
-                            and p.get("productId") is not None and p.get("name")):
-                        sealed_products.append(p)
-                    continue
-                slots = num_to_slots.setdefault(num, {})
-                pattern = tcgcsv.product_pattern(p)
-                if pattern:
-                    slots.setdefault(pattern, p)
-                    continue
-                prev = slots.get("base")
-                if prev is None or ("(" in str(prev.get("name") or "")
-                                    and "(" not in str(p.get("name") or "")):
-                    slots["base"] = p
+                # #156 NA3: Ein Produkt mit falsch typisiertem `name`/`extendedData` fällt
+                # weg (nicht das Set, und nicht als „Sealed" durchgewunken).
+                try:
+                    if not tcgcsv.product_brauchbar(p):
+                        log.warning("TCGplayer-Übernahme %s: Produkt %.80r unbrauchbar – übersprungen.",
+                                    region, p.get("productId"))
+                        continue
+                    num = tcgcsv.product_number(p)
+                    if not num:
+                        # NUR echte Sealed (Number-Feld fehlt ganz) — Karten mit
+                        # nicht-numerischer Nummer (TG01/…, SVP001) sind KEINE
+                        # Sealed-Produkte (Panel-Fund #46).
+                        if (tcgcsv.is_sealed_product(p)
+                                and p.get("productId") is not None and p.get("name")):
+                            sealed_products.append(p)
+                        continue
+                    slots = num_to_slots.setdefault(num, {})
+                    pattern = tcgcsv.product_pattern(p)
+                    if pattern:
+                        slots.setdefault(pattern, p)
+                        continue
+                    prev = slots.get("base")
+                    if prev is None or ("(" in str(prev.get("name") or "")
+                                        and "(" not in str(p.get("name") or "")):
+                        slots["base"] = p
+                except Exception as exc:  # noqa: BLE001 — ein Produkt darf das Set nicht kippen
+                    log.warning("TCGplayer-Übernahme %s: Produkt fällt weg: %r", region, exc)
             price_rows = await tcgcsv.get_prices(category, gid)
             touched = False
+            # #156: Zähler erst nach dem Commit zu den Läufen addiert.
+            set_prices = set_images = set_sealed_neu = 0
+            sealed_im_set: dict[int, SealedCatalog] = {}
             for card_id, local_id in rows:
                 lid = local_id or ""
                 # Führende Nullen weg, wie product_number es tut („009" → „9",
@@ -473,59 +590,103 @@ async def fill_region_from_tcgplayer(db: Session, region: str = "ja") -> dict:
                 # Normalpreis, Panel-Fund). Muster-Spalten laufen separat.
                 p = slots.get("base")
                 pid = p.get("productId") if p else None
-                if p is not None:
-                    # Bild: atomar NUR wo noch keins steht (Race-Schutz gegen ein
-                    # zwischenzeitlich geschriebenes TCGdex-Bild, #41 Slice 1).
-                    img = tcgcsv.hires_image_url(p)
-                    if img:
-                        res = db.execute(
-                            update(TcgdexCatalog)
-                            .where(TcgdexCatalog.card_id == card_id,
-                                   TcgdexCatalog.image_url.is_(None))
-                            .values(image_url=img, image_source="tcgplayer")
-                            .execution_options(synchronize_session=False)
-                        )
-                        if res.rowcount:
-                            images += 1
-                            touched = True
-                vals: dict = {}
-                if p is not None:
-                    # EN-Name (nur falls fehlend, via COALESCE) + Basispreis.
-                    # Nummern-Suffix („… - 032/063") aus dem Produktnamen
-                    # schneiden — landet sonst als Kartenname im UI (v1.7.3).
-                    name = tcgcsv.clean_card_name(p.get("name"))
-                    if name:
-                        vals["name_en"] = func.coalesce(TcgdexCatalog.name_en, name)
-                    usd = tcgcsv.market_usd_for(price_rows, pid)
-                    if usd is not None:
-                        vals["price_usd"] = usd
-                # Varianten (#63): Subtypen des Basisprodukts + Muster-Produkte.
-                # Liegen Preisdaten der Gruppe vor, sind die Varianten-Spalten
-                # AUTHORITATIV (found-or-NULL) — sonst hielte der gemeinsame
-                # Zeitstempel einen verschwundenen Varianten-Preis ewig frisch
-                # (Panel-Fund). Ohne Preisdaten (Ausfall) nichts anfassen.
-                if price_rows:
-                    vals["price_usd_holo"] = tcgcsv.usd_for_subtype(
-                        price_rows, pid, "Holofoil") if pid is not None else None
-                    vals["price_usd_reverse"] = tcgcsv.usd_for_subtype(
-                        price_rows, pid, "Reverse Holofoil") if pid is not None else None
-                    for slot_name, col in (("pokeball", "price_usd_pokeball"),
-                                           ("masterball", "price_usd_masterball")):
-                        sp = slots.get(slot_name)
-                        vals[col] = (tcgcsv.market_usd_for(price_rows, sp.get("productId"))
+                # #156 NA2 (R1): EINE Karte ist ein Savepoint — scheitert ihr Schreiben
+                # (aus welchem Grund auch immer), fällt sie weg, nicht das Set.
+                k_images = k_prices = 0
+                k_touched = False
+                try:
+                    with db.begin_nested():
+                        if p is not None:
+                            # Bild: atomar NUR wo noch keins steht (Race-Schutz gegen ein
+                            # zwischenzeitlich geschriebenes TCGdex-Bild, #41 Slice 1).
+                            img = tcgcsv.hires_image_url(p)
+                            if img:
+                                res = db.execute(
+                                    update(TcgdexCatalog)
+                                    .where(TcgdexCatalog.card_id == card_id,
+                                           TcgdexCatalog.image_url.is_(None))
+                                    .values(image_url=img, image_source="tcgplayer")
+                                    .execution_options(synchronize_session=False)
+                                )
+                                if res.rowcount:
+                                    k_images += 1
+                                    k_touched = True
+                        vals: dict = {}
+                        if p is not None:
+                            # EN-Name (nur falls fehlend, via COALESCE) + Basispreis.
+                            # Nummern-Suffix („… - 032/063") aus dem Produktnamen
+                            # schneiden — landet sonst als Kartenname im UI (v1.7.3).
+                            name = text_aus_fremddaten(tcgcsv.clean_card_name(p.get("name")))
+                            if name:
+                                vals["name_en"] = func.coalesce(TcgdexCatalog.name_en, name)
+                        # $-Stand der Karte als GANZES (#156 NA1/NA2): Ein Stempel deckt nur,
+                        # was im selben Zug geschrieben wird — bei vorhandenen Preisdaten der
+                        # Gruppe werden ALLE fünf $-Spalten aus derselben Quelle geschrieben
+                        # (found-or-NULL, #63). Ist irgendein $-Wert, den die Quelle liefert,
+                        # unbrauchbar (kaputt, nicht „fehlt"), bleibt der alte Stand der Karte
+                        # vollständig (alle $-Spalten UND der Stempel). Ein Nullpreis (0,
+                        # unter einem Cent) heißt „kein Preis" = fehlt, nicht kaputt.
+                        usd_vals: dict = {}
+                        usd_kaputt = False
+
+                        def _usd(spalte, roh):
+                            nonlocal usd_kaputt
+                            if roh is not None and ist_nullpreis(roh):
+                                roh = None
+                            if roh is not None:
+                                wert = preis_aus_fremddaten(roh, f"{card_id} {spalte}")
+                                if wert is None:
+                                    usd_kaputt = True
+                                roh = wert
+                            usd_vals[spalte] = roh
+
+                        # Liegen Preisdaten der Gruppe vor, sind die $-Spalten AUTHORITATIV
+                        # (found-or-NULL) — sonst hielte der gemeinsame Zeitstempel einen
+                        # verschwundenen Preis ewig frisch (Panel-Fund). Ohne Preisdaten
+                        # (Ausfall) nichts anfassen.
+                        # #156 NA3: Eine productId, die kein brauchbarer Schlüssel ist (NaN,
+                        # Liste, über int4, bool, fehlend), trifft keinen Preissatz — das ist
+                        # NICHT „kein Preis", sondern „Quelle unbrauchbar": der alte $-Stand
+                        # bleibt samt Stempel (kaputt ≠ fehlt).
+                        if p is not None and int4_aus_fremddaten(pid) is None:
+                            usd_kaputt = True
+                        sp_pid_kaputt = any(
+                            slots.get(n_) is not None and int4_aus_fremddaten(slots[n_].get("productId")) is None
+                            for n_ in ("pokeball", "masterball"))
+                        if sp_pid_kaputt:
+                            usd_kaputt = True
+                        if price_rows:
+                            _usd("price_usd", tcgcsv.market_usd_for(price_rows, pid)
+                                 if p is not None else None)
+                            _usd("price_usd_holo", tcgcsv.usd_for_subtype(
+                                price_rows, pid, "Holofoil") if pid is not None else None)
+                            _usd("price_usd_reverse", tcgcsv.usd_for_subtype(
+                                price_rows, pid, "Reverse Holofoil") if pid is not None else None)
+                            for slot_name, col in (("pokeball", "price_usd_pokeball"),
+                                                   ("masterball", "price_usd_masterball")):
+                                sp = slots.get(slot_name)
+                                _usd(col, tcgcsv.market_usd_for(price_rows, sp.get("productId"))
                                      if sp is not None else None)
-                if any(k.startswith("price_usd") for k in vals):
-                    vals["price_usd_updated"] = stamp  # Stand gilt für alle $-Spalten
-                if vals:
-                    db.execute(
-                        update(TcgdexCatalog)
-                        .where(TcgdexCatalog.card_id == card_id)
-                        .values(**vals)
-                        .execution_options(synchronize_session=False)
-                    )
-                    if "price_usd" in vals:
-                        prices += 1
-                    touched = True
+                        if not usd_kaputt:
+                            vals.update(usd_vals)
+                        if any(k.startswith("price_usd") for k in vals):
+                            vals["price_usd_updated"] = stamp  # Stand gilt für alle $-Spalten
+                        if vals:
+                            res_k = db.execute(
+                                update(TcgdexCatalog)
+                                .where(TcgdexCatalog.card_id == card_id)
+                                .values(**vals)
+                                .execution_options(synchronize_session=False)
+                            )
+                            if "price_usd" in vals and vals["price_usd"] is not None and res_k.rowcount:
+                                k_prices += 1  # nur, wenn das Update eine Zeile mit Preis traf
+                            k_touched = True
+                except Exception as exc:  # noqa: BLE001 — eine Karte darf das Set nicht kippen
+                    log.warning("TCGplayer-Übernahme %s: Karte %r fällt weg: %r", region, card_id, exc)
+                    continue
+                set_images += k_images
+                set_prices += k_prices
+                touched = touched or k_touched
             karten_touched = touched
             # Sealed-Katalog (#46): Produkte ohne Nummer upserten — echte
             # Produkte für den Picker, mit CDN-Bild + täglichem Marktpreis.
@@ -538,28 +699,53 @@ async def fill_region_from_tcgplayer(db: Session, region: str = "ja") -> dict:
                 spid = int4_aus_fremddaten(roh_id)
                 if not spid:
                     continue
-                row_s = db.get(SealedCatalog, spid)
-                if row_s is None:
-                    row_s = SealedCatalog(product_id=spid, region=region,
-                                          name=str(sp["name"]).strip())
-                    db.add(row_s)
-                    sealed_neu += 1
-                row_s.region = region
-                row_s.set_code = set_code
-                row_s.set_id = set_id
-                row_s.name = str(sp["name"]).strip()
-                img_s = tcgcsv.hires_image_url(sp)
-                if img_s:
-                    row_s.image_url = img_s
-                # Preissätze mit der ROHEN Kennung suchen (Vergleich per ==, wie
-                # vorher): ein Text-productId „123" findet seinen Text-Preissatz.
-                usd_s = tcgcsv.market_usd_for(price_rows, roh_id)
-                if usd_s is not None:
-                    row_s.price_usd = usd_s
-                    row_s.price_usd_updated = stamp
+                # #156 NA1: Name ist Fremdtext (NUL sprengt den Commit des Sets) —
+                # dieses Produkt fällt weg, nicht das Set.
+                name_s = text_aus_fremddaten(str(sp["name"]).strip())
+                if not name_s:
+                    continue
+                # Dieselbe Kennung zweimal im Set („15900031" und 15900031): EIN
+                # Eintrag — `db.get` sieht die noch nicht geschriebene Zeile nicht
+                # (autoflush aus), das zweite `add` gäbe eine UniqueViolation.
+                # #156 NA2 (R1): ein Sealed-Produkt ist ein Savepoint.
+                neu_s = False
+                try:
+                    with db.begin_nested():
+                        row_s = sealed_im_set.get(spid) or db.get(SealedCatalog, spid)
+                        if row_s is None:
+                            row_s = SealedCatalog(product_id=spid, region=region, name=name_s)
+                            db.add(row_s)
+                            neu_s = True
+                        row_s.region = region
+                        row_s.set_code = set_code
+                        row_s.set_id = set_id
+                        row_s.name = name_s
+                        img_s = tcgcsv.hires_image_url(sp)
+                        if img_s:
+                            row_s.image_url = img_s
+                        # Preissätze mit der ROHEN Kennung suchen (Vergleich per ==, wie
+                        # vorher): ein Text-productId „123" findet seinen Text-Preissatz.
+                        # Nullpreis = kein Preis; kaputt = alter Preis und Stempel bleiben.
+                        roh_s = tcgcsv.market_usd_for(price_rows, roh_id)
+                        usd_s = (None if ist_nullpreis(roh_s)
+                                 else preis_aus_fremddaten(roh_s, f"sealed {spid}"))
+                        if usd_s is not None:
+                            row_s.price_usd = usd_s
+                            row_s.price_usd_updated = stamp
+                        db.flush()
+                except Exception as exc:  # noqa: BLE001 — ein Produkt darf das Set nicht kippen
+                    log.warning("TCGplayer-Übernahme %s: Sealed %r fällt weg: %r", region, spid, exc)
+                    sealed_im_set.pop(spid, None)
+                    continue
+                sealed_im_set[spid] = row_s
+                set_sealed_neu += 1 if neu_s else 0
                 touched = True
             if touched:
                 db.commit()
+                # nur, was auch geschrieben wurde (#156)
+                prices += set_prices
+                images += set_images
+                sealed_neu += set_sealed_neu
             if karten_touched:
                 # Abdeckungs-Kennzahl zählt nur KARTEN-Treffer — reine
                 # Sealed-Schreiber würden sie sonst aufblähen (Panel-Fund).
@@ -621,7 +807,17 @@ async def enrich_catalog(db: Session, limit: int = 500) -> dict:
     for cid, tc in data.items():
         row = db.get(TcgdexCatalog, cid)
         if row:
-            _apply_full(row, tc)
+            # #156 NA2 (R1): eine Zeile ist ein Savepoint — scheitert sie beim
+            # Schreiben, bleibt sie `enriched=False` (nächster Lauf holt sie
+            # wieder), der Schub läuft weiter.
+            try:
+                with db.begin_nested():
+                    _apply_full(row, tc)
+                    db.flush()
+            except Exception as exc:  # noqa: BLE001
+                log.warning("Katalog-Enrichment: %s fällt beim Schreiben weg: %r", cid, exc)
+                fehler.append(cid)
+                continue
             n += 1
     db.commit()
     remaining = db.scalar(
@@ -731,14 +927,19 @@ async def refresh_catalog_eur(db: Session, limit: int = 500) -> dict:
             continue
         visited += 1
         tc = data.get(cid)
-        if tc is not None:
-            pr = catalog_prices(tc.pricing)
-            if pr["eur"] is not None:
-                row.price_eur = pr["eur"]
-                if pr["eur_updated"] is not None:
-                    row.price_eur_updated = pr["eur_updated"]
-                updated += 1
-        row.price_eur_checked = now
+        try:
+            with db.begin_nested():   # #156 NA2 (R1): eine Zeile ist ein Savepoint
+                if tc is not None:
+                    pr = catalog_prices(tc.pricing)
+                    if pr["eur"] is not None:
+                        row.price_eur = pr["eur"]
+                        if pr["eur_updated"] is not None:
+                            row.price_eur_updated = pr["eur_updated"]
+                        updated += 1
+                row.price_eur_checked = now
+                db.flush()
+        except Exception as exc:  # noqa: BLE001
+            log.warning("Katalog-€-Repass: %s fällt beim Schreiben weg: %r", cid, exc)
 
     # SessionLocal läuft mit autoflush=False (Panel-Fund KLEIN 6, database.py) —
     # ohne den expliziten flush sähen die folgenden Abfragen die obigen

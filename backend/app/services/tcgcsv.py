@@ -10,8 +10,10 @@ mit CDN-Bildern auch für brandneue Sets. Etikette: ~250 ms zwischen Requests
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import re
+import unicodedata
 from typing import Optional
 from urllib.parse import urlparse
 
@@ -35,6 +37,20 @@ _ETIQUETTE_SECONDS = 0.25   # tcgcsv-FAQ: ~250 ms zwischen Requests
 _HEADERS = {"User-Agent": "PokeCollect/1.0 (self-hosted collection app)"}
 
 
+def _ganzzahl_oder_nan(text: str):
+    """
+    `parse_int` für `json.loads` (#156 NA1): `int()` wirft ab 4301 Stellen und
+    ließ die ganze Antwort (alle Preise eines Sets) scheitern. Eine überlange
+    Ganzzahl wird zu NaN: nie gleich einer anderen Kennung (NaN != NaN, also
+    trifft sie auch keinen Preissatz), und von der Preis- und der int4-Prüfung
+    verworfen.
+    """
+    try:
+        return int(text)
+    except ValueError:
+        return float("nan")
+
+
 async def _get_json(path: str, *, sleep=asyncio.sleep) -> Optional[object]:
     """Ein GET auf tcgcsv (mit Etikette-Pause davor). None bei Fehler/kein JSON."""
     await sleep(_ETIQUETTE_SECONDS)
@@ -44,7 +60,7 @@ async def _get_json(path: str, *, sleep=asyncio.sleep) -> Optional[object]:
         if resp.status_code != 200:
             log.warning("tcgcsv %s → Status %s", path, resp.status_code)
             return None
-        return resp.json()
+        return json.loads(resp.content, parse_int=_ganzzahl_oder_nan)
     except (httpx.HTTPError, ValueError) as exc:
         log.warning("tcgcsv %s fehlgeschlagen: %s", path, exc)
         return None
@@ -84,11 +100,22 @@ def set_code_from_group(name: Optional[str]) -> Optional[str]:
 
 def _ext(product: dict, field: str) -> Optional[str]:
     """Wert aus TCGplayers extendedData-Liste [{name,value},…] lesen."""
-    for e in product.get("extendedData") or []:
+    ed = product.get("extendedData")
+    for e in (ed if isinstance(ed, list) else []):   # #156 NA3: bool/Zahl iterieren nicht
         if isinstance(e, dict) and e.get("name") == field:
             v = e.get("value")
             return str(v).strip() if v is not None else None
     return None
+
+
+def product_brauchbar(product: dict) -> bool:
+    """
+    Ein Produkt, dessen Felder ihren Typ haben (#156 NA3): `name` fehlt oder ist Text,
+    `extendedData` fehlt oder ist eine Liste. Sonst ist das Produkt kaputt und fällt
+    weg — es darf weder das Set kippen noch (ohne extendedData) als Sealed durchgehen.
+    """
+    return (product.get("name") is None or isinstance(product.get("name"), str)) and (
+        product.get("extendedData") is None or isinstance(product.get("extendedData"), list))
 
 
 def product_number(product: dict) -> Optional[str]:
@@ -129,7 +156,8 @@ def product_pattern(product: dict) -> Optional[str]:
     „Gothitelle (Poke Ball Pattern)". Tolerant gegen Schreibvarianten
     (é, mit/ohne Leerzeichen — Panel-Fund). Rückgabe "pokeball"/"masterball"/None.
     """
-    n = (product.get("name") or "").lower().replace("é", "e").replace(" ", "")
+    name = product.get("name")
+    n = (name if isinstance(name, str) else "").lower().replace("é", "e").replace(" ", "")
     if "masterballpattern" in n:
         return "masterball"
     if "pokeballpattern" in n:
@@ -177,6 +205,8 @@ def hires_image_url(product: dict) -> Optional[str]:
         return None
     if parsed.scheme != "https" or parsed.hostname != IMAGE_HOST:
         return None
+    if any(unicodedata.category(c) in ("Cc", "Cs") for c in url):
+        return None  # #156 NA1
     return url.replace("_200w", "_in_1000x1000")
 
 

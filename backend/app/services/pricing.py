@@ -25,7 +25,7 @@ den AppSettings (DB, Settings-Seite) und erst als Fallback aus der ENV.
 from __future__ import annotations
 
 import logging
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from decimal import ROUND_HALF_UP, Decimal
 from typing import Optional
 
@@ -39,6 +39,7 @@ from app.services import fx
 from app.services.card_image_service import fetch_tcgdex_card, resolve_set_id
 from app.services.catalog_lookup import catalog_row_for
 from app.services.cardmarket import CardmarketCredentials
+from app.services.zahlen import ist_nullpreis, preis_aus_fremddaten
 from app.services.tcgdex import CardMarketPricing
 
 log = logging.getLogger(__name__)
@@ -61,10 +62,30 @@ def _is_holo(folierung: Optional[str]) -> bool:
     return "holo" in f
 
 
-def _first(*values) -> Optional[float]:
-    for v in values:
-        if v is not None:
-            return v
+def _kette(eigen: str, *paare) -> Optional[float]:
+    """
+    Der erste gültige Preis einer Kette aus (Produkt, Wert)-Paaren in fester
+    Reihenfolge (#156 NA3). `eigen` ist das Produkt der Karte („holo" bei einer
+    Holo-/Reverse-Karte), alles andere ein Ausweichprodukt (Normalpreis).
+    - Fehlend (None, Nullpreis) darf auf das nächste Paar ausweichen, auch auf ein
+      anderes Produkt (Holo-Karte ohne Holo-Preis → Normalpreis, wie bisher).
+    - KAPUTT (Text, bool, NaN, negativ, über der Grenze) ist nicht „fehlt": hat das
+      EIGENE Produkt einen kaputten Wert, gilt kein Wert eines ANDEREN Produkts
+      (der Holo-Preis 12,50 € würde sonst zum Normalpreis 0,02 €); Werte desselben
+      Produkts (avg30 → avg7 …) zählen weiter, der erste gültige gewinnt.
+    """
+    eigen_kaputt = False
+    for produkt, v in paare:
+        if v is None or ist_nullpreis(v):
+            continue
+        gueltig = preis_aus_fremddaten(v, "cardmarket", _WERT_MAX, _WERT_MIN) is not None
+        if not gueltig:
+            if produkt == eigen:
+                eigen_kaputt = True
+            continue
+        if produkt != eigen and eigen_kaputt:
+            continue   # kaputt ≠ fehlt: kein Ausweichen auf ein anderes Produkt
+        return v
     return None
 
 
@@ -111,17 +132,17 @@ def pick_cardmarket_price(
         # Foil-Werte vor dem Normal-Tagespreis avg1 — sonst gewänne der
         # Normal-Tagespreis (0,02 €) über den Foil-30d-Wert (0,08 €) und der
         # Reverse-Fix wäre für daily-Nutzer wirkungslos.
-        chain_30d = (cm.avg30_holo, cm.avg30, cm.avg7_holo, cm.avg7, cm.avg,
-                     cm.trend_holo, cm.trend)
+        chain_30d = (("holo", cm.avg30_holo), ("n", cm.avg30), ("holo", cm.avg7_holo), ("n", cm.avg7),
+                     ("n", cm.avg), ("holo", cm.trend_holo), ("n", cm.trend))
         if daily:
-            val = _first(cm.avg1_holo, cm.avg30_holo, cm.avg7_holo,
-                         cm.avg1, cm.avg30, cm.avg7, cm.avg,
-                         cm.trend_holo, cm.trend)
+            val = _kette("holo", ("holo", cm.avg1_holo), ("holo", cm.avg30_holo), ("holo", cm.avg7_holo),
+                         ("n", cm.avg1), ("n", cm.avg30), ("n", cm.avg7), ("n", cm.avg),
+                         ("holo", cm.trend_holo), ("n", cm.trend))
         else:
-            val = _first(*chain_30d)
+            val = _kette("holo", *chain_30d)
     else:
-        chain_30d = (cm.avg30, cm.avg7, cm.avg, cm.trend)
-        val = _first(cm.avg1, *chain_30d) if daily else _first(*chain_30d)
+        chain_30d = (("n", cm.avg30), ("n", cm.avg7), ("n", cm.avg), ("n", cm.trend))
+        val = _kette("n", ("n", cm.avg1), *chain_30d) if daily else _kette("n", *chain_30d)
     if val is None:
         return None
     return Decimal(str(val))
@@ -231,7 +252,10 @@ def _usd_stand_frisch(stand: Optional[str]) -> bool:
         return False
     if dt.tzinfo is None:
         dt = dt.replace(tzinfo=timezone.utc)
-    return (datetime.now(timezone.utc) - dt).days <= _MAX_USD_STAND_TAGE
+    alter = datetime.now(timezone.utc) - dt
+    if alter < -timedelta(days=1):
+        return False   # #156 NA2: ein Stand in der Zukunft (Altdaten) ist nie „frisch"
+    return alter.days <= _MAX_USD_STAND_TAGE
 
 
 def _hat_muster_preisprodukt(card: PokemonCard) -> bool:
@@ -337,7 +361,7 @@ async def refresh_prices_for_cards(db: Session, card_ids: list[int]) -> None:
         nonlocal usd_rate, usd_rate_geholt, variante_zuletzt
         usd, variante_zuletzt = _usd_from_catalog_mit_variante(db, card)
         # 0/negativ = Datenfehler in der Quelle, kein Preis (nie 0 schreiben)
-        if usd is None or usd <= 0:
+        if usd is None or not usd.is_finite() or usd <= 0:
             return None
         if not usd_rate_geholt:
             usd_rate = await fx.usd_eur_rate()
@@ -357,30 +381,37 @@ async def refresh_prices_for_cards(db: Session, card_ids: list[int]) -> None:
             card = db.get(PokemonCard, card_id)
             if not card:
                 continue
-            quelle = "tcgdex-cardmarket"
-            price: Optional[Decimal] = None
-            eur_geprueft = True
-            # Kette 0: Muster-Produktpreis hat Vorrang vor Cardmarket-Basis-€.
-            if _hat_muster_preisprodukt(card):
-                price = await usd_in_eur(card)
-                if price is not None:
-                    # Kurs UND Variante im Verlauf dokumentieren → die $-Basis
-                    # bleibt auditierbar, auch wenn die Karte später umgestellt
-                    # wird („tcgplayer-usd@0.8666/pokeball", v1.8.2).
-                    quelle = _usd_quelle(usd_rate, variante_zuletzt)
-            if price is None:
-                price, eur_geprueft = await _price_for_card(db, card, price_source)
-            if price is None:
-                price = _cardmarket_oauth_fallback(db, card)
-                if price is not None:
-                    quelle = "cardmarket-oauth"
-            # $-Fallback NUR wenn die €-Quelle wirklich geprüft wurde (nicht
-            # bei TCGdex-Ausfall). Varianten-Wahl (inkl. echtem Holo über den
-            # Holofoil-Subtyp) übernimmt _usd_from_catalog (#63).
-            if price is None and eur_geprueft:
-                price = await usd_in_eur(card)
-                if price is not None:
-                    quelle = _usd_quelle(usd_rate, variante_zuletzt)
+            # #156 NA2 (R1): Die Preisfindung EINER Karte ist isoliert — ein Fehler dabei
+            # (kaputte Fremddaten, Netz) lässt diese Karte ohne neuen Preis, nicht den
+            # Lauf (vorher rollte er ALLE Karten zurück).
+            try:
+                quelle = "tcgdex-cardmarket"
+                price: Optional[Decimal] = None
+                eur_geprueft = True
+                # Kette 0: Muster-Produktpreis hat Vorrang vor Cardmarket-Basis-€.
+                if _hat_muster_preisprodukt(card):
+                    price = await usd_in_eur(card)
+                    if price is not None:
+                        # Kurs UND Variante im Verlauf dokumentieren → die $-Basis
+                        # bleibt auditierbar, auch wenn die Karte später umgestellt
+                        # wird („tcgplayer-usd@0.8666/pokeball", v1.8.2).
+                        quelle = _usd_quelle(usd_rate, variante_zuletzt)
+                if price is None:
+                    price, eur_geprueft = await _price_for_card(db, card, price_source)
+                if price is None:
+                    price = _cardmarket_oauth_fallback(db, card)
+                    if price is not None:
+                        quelle = "cardmarket-oauth"
+                # $-Fallback NUR wenn die €-Quelle wirklich geprüft wurde (nicht
+                # bei TCGdex-Ausfall). Varianten-Wahl (inkl. echtem Holo über den
+                # Holofoil-Subtyp) übernimmt _usd_from_catalog (#63).
+                if price is None and eur_geprueft:
+                    price = await usd_in_eur(card)
+                    if price is not None:
+                        quelle = _usd_quelle(usd_rate, variante_zuletzt)
+            except Exception as exc:  # noqa: BLE001
+                log.warning("Preisupdate: Karte %s ohne neuen Preis: %.200r", card_id, exc)
+                continue
             if price is None:
                 continue
             card.wert_eur = price
@@ -427,7 +458,7 @@ async def refresh_sealed_prices(db: Session) -> None:
                 log.debug("Sealed %s: $-Datenstand zu alt – übersprungen.", product.id)
                 continue
             usd = Decimal(str(row.price_usd))
-            if usd <= 0:
+            if not usd.is_finite() or usd <= 0:   # NaN aus Altdaten (vor #156) wirft sonst im Vergleich
                 continue
             if not usd_rate_geholt:
                 usd_rate = await fx.usd_eur_rate()

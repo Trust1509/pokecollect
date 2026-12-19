@@ -22,7 +22,7 @@ from sqlalchemy import select
 from app.database import SessionLocal
 from app.models.pokemon_set import PokemonSet
 from app.services import tcgdex
-from app.services.zahlen import int4_aus_fremddaten
+from app.services.zahlen import int4_aus_fremddaten, text_aus_fremddaten
 
 log = logging.getLogger(__name__)
 
@@ -143,14 +143,56 @@ def _kartenzahl(detail: dict, brief, feld: str) -> Optional[int]:
     return None
 
 
+_t = text_aus_fremddaten  # kurz: Fremdtext ohne Steuerzeichen oder None (#156 NA1)
+
+
+def _kuerzel_official(detail: dict) -> str:
+    """
+    `abbreviation.official` eines Set-Details als Großbuchstaben-Kürzel (#156),
+    sonst "". Kommt roh aus dem TCGdex-JSON: Zahl, Liste, Objekt oder ein
+    `abbreviation`, das kein Objekt ist, zählt als fehlend — vorher warf `.upper()`
+    bzw. `.strip()` darauf einen AttributeError und kippte den ganzen Set-Sync.
+    Ein Text mit Steuerzeichen (NUL …) oder über 40 Zeichen zählt ebenfalls als
+    fehlend; sonst wird getrimmt (`strip()`) und in Großbuchstaben gewandelt.
+    """
+    ab = detail.get("abbreviation") if isinstance(detail, dict) else None
+    wert = text_aus_fremddaten(ab.get("official") if isinstance(ab, dict) else None, 40)
+    # #156 NA1: Text mit Steuerzeichen (NUL …) zählt als fehlend — das Kürzel wird
+    # Primärschlüssel (`code`), NUL sprengte den Commit aller Sets.
+    return wert.strip().upper() if wert else ""
+
+
+def _versuche(db, was: str, fn) -> bool:
+    """
+    Führt `fn` (Schreiben EINES Sets) in einem Savepoint aus (#156 NA2, R1): ein
+    Fehler — gleich welcher — nimmt nur dieses Set zurück (geloggt mit repr), die
+    übrigen Sets laufen weiter. Gewählt statt eines Fangs ums Holen: der Fehler
+    entsteht erst beim Schreiben (Flush), und ein Savepoint räumt auch halb
+    gesetzte Spalten und Primärschlüssel-Konflikte ab.
+    """
+    try:
+        with db.begin_nested():
+            fn()
+            db.flush()
+        return True
+    except Exception as exc:  # noqa: BLE001
+        log.warning("Set-Sync: %s fällt weg: %r", was, exc)
+        return False
+
+
 async def _fetch_all_details(set_ids: list[str], lang: str = "en") -> dict[str, dict]:
     """Holt Set-Details nebenläufig (begrenzt). Liefert {set_id: detail_json}."""
     sem = asyncio.Semaphore(_DETAIL_CONCURRENCY)
     out: dict[str, dict] = {}
 
     async def one(sid: str):
-        async with sem:
-            d = await tcgdex.get_set(sid, lang)
+        # #156 NA2 (R1): der Abruf EINES Sets darf nicht über `gather` alle abbrechen.
+        try:
+            async with sem:
+                d = await tcgdex.get_set(sid, lang)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("Set-Details %r nicht abrufbar: %r", sid, exc)
+            return
         if isinstance(d, dict):
             out[sid] = d
 
@@ -160,6 +202,7 @@ async def _fetch_all_details(set_ids: list[str], lang: str = "en") -> dict[str, 
 
 async def _sync_region_sets(
     db, region: str, by_setid: dict[str, PokemonSet], used_codes: set[str],
+    gesperrt: frozenset = frozenset(),
 ) -> int:
     """
     Sets einer nicht-westlichen Region (eigene Nummernkreise) additiv anlegen.
@@ -179,11 +222,11 @@ async def _sync_region_sets(
     sets = await tcgdex.get_sets(region)
     if not sets:
         return 0
-    details = await _fetch_all_details([s.id for s in sets if s.id], region)
+    details = await _fetch_all_details([s.id for s in sets if _t(s.id)], region)
     created = 0
     for s in sets:
         sid = s.id
-        if not sid or sid in by_setid:
+        if not _t(sid) or sid in by_setid or sid in gesperrt:  # #156 NA1: set.id mit Steuerzeichen → Set fällt weg
             continue
         d = details.get(sid)
         if not d:
@@ -193,26 +236,32 @@ async def _sync_region_sets(
             # späterer Sync mehr an). Fail-closed — der nächste Sync holt es nach.
             log.warning("Region %s: keine Details für %r — übersprungen (Retry beim nächsten Sync).", region, sid)
             continue
-        serie = d["serie"].get("id") if isinstance(d.get("serie"), dict) else None
-        if serie in tcgdex.EXCLUDED_SERIES:
-            continue  # Pokémon TCG Pocket nicht indizieren
+        serie, _ = tcgdex.serie_pruefen(d)
+        if tcgdex.serie_ausgeschlossen(d):
+            continue  # Pokémon TCG Pocket nicht indizieren (und Sets mit kaputter Serie: fail-closed, NA3)
         code = sid  # aufgedruckter Code = TCGdex-set.id für diese Regionen
         if code in used_codes:
             log.warning("Region %s: Set-Code %r bereits belegt — übersprungen.", region, code)
             continue
-        row = PokemonSet(code=code, name=(d.get("name") or s.name or sid), set_id=sid)
-        row.card_count_official = _kartenzahl(d, s, "official")
-        row.card_count_total = _kartenzahl(d, s, "total")
-        if serie:
-            row.series_id = serie
-        logo = d.get("logo") or s.logo
-        if logo and tcgdex.is_allowed_image_url(logo):
-            row.logo_url = f"{logo.rstrip('/')}.png"
-        symbol = d.get("symbol") or _symbol_url(serie, sid)
-        if symbol and tcgdex.is_allowed_image_url(symbol):
-            row.symbol_url = f"{symbol.rstrip('/')}.png"
-        db.add(row)
-        by_setid[sid] = row
+        def schreibe(s=s, d=d, sid=sid, code=code, serie=serie):
+            row = PokemonSet(code=code, name=(_t(d.get("name")) or _t(s.name) or sid), set_id=sid)
+            row.card_count_official = _kartenzahl(d, s, "official")
+            row.card_count_total = _kartenzahl(d, s, "total")
+            if serie:
+                row.series_id = serie
+            logo = _t(d.get("logo")) or _t(s.logo)
+            if logo and tcgdex.is_allowed_image_url(logo):
+                row.logo_url = f"{logo.rstrip('/')}.png"
+            symbol = _t(d.get("symbol")) or _symbol_url(serie, sid)
+            if symbol and tcgdex.is_allowed_image_url(symbol):
+                row.symbol_url = f"{symbol.rstrip('/')}.png"
+            db.add(row)
+            ergebnis["row"] = row
+
+        ergebnis: dict = {}
+        if not _versuche(db, f"Region {region}, Set {sid!r}", schreibe):
+            continue
+        by_setid[sid] = ergebnis["row"]
         used_codes.add(code)
         created += 1
     if created:
@@ -241,38 +290,38 @@ async def sync_sets() -> dict:
 
     # Set-Details holen → abbreviation.official → code-Match (Auto-Auflösung),
     # liefert zugleich serie + symbol zuverlässig (anders als die Liste).
-    details = await _fetch_all_details([s.id for s in en])
+    details = await _fetch_all_details([s.id for s in en if _t(s.id)])
     abbr_to_id: dict[str, str] = {}
     for sid, d in details.items():
-        ab = d.get("abbreviation")
-        if isinstance(ab, dict) and ab.get("official"):
-            abbr_to_id[ab["official"].upper()] = sid
+        kuerzel = _kuerzel_official(d)
+        if kuerzel and _t(sid):   # #156 NA2: nie eine set.id mit Steuerzeichen in eine BESTEHENDE Zeile
+            abbr_to_id[kuerzel] = sid
 
     # Pokémon TCG Pocket (serie 'tcgp') ausschließen – rein digitale Karten.
     excluded_set_ids = {
         sid for sid, d in details.items()
-        if isinstance(d.get("serie"), dict) and d["serie"].get("id") in tcgdex.EXCLUDED_SERIES
+        if tcgdex.serie_ausgeschlossen(d)   # #156 NA3: kaputte Serie-Id (unhashbar) kippt nichts
     }
 
     def _enrich(row, src, d, de_src):
-        row.name_en = d.get("name") or (src.name if src else None) or row.name_en
+        row.name_en = (_t(d.get("name")) or (_t(src.name) if src else None)) or row.name_en
         official = _kartenzahl(d, src, "official")
         total = _kartenzahl(d, src, "total")
         if official is not None:
             row.card_count_official = official
         if total is not None:
             row.card_count_total = total
-        serie = d["serie"].get("id") if isinstance(d.get("serie"), dict) else None
-        serie = serie or _series_from_logo(src.logo if src else None)
+        serie = tcgdex.serie_pruefen(d)[0]
+        serie = serie or _series_from_logo(_t(src.logo) if src else None)
         if serie:
             row.series_id = serie
-        logo = d.get("logo") or (src.logo if src else None)
+        logo = _t(d.get("logo")) or (_t(src.logo) if src else None)
         if logo and tcgdex.is_allowed_image_url(logo):
             row.logo_url = f"{logo.rstrip('/')}.png"
-        symbol = d.get("symbol") or _symbol_url(serie, row.set_id)
+        symbol = _t(d.get("symbol")) or _symbol_url(serie, row.set_id)
         if symbol and tcgdex.is_allowed_image_url(symbol):
             row.symbol_url = f"{symbol.rstrip('/')}.png"
-        if de_src and de_src.name:
+        if de_src and _t(de_src.name):
             row.name = de_src.name
 
     db = SessionLocal()
@@ -289,39 +338,58 @@ async def sync_sets() -> dict:
         used_codes = set(by_code.keys())
 
         # Bestehende Zeilen: set_id auflösen (Brücke/abbreviation) + anreichern
+        gesperrt: set[str] = set()   # set_ids, deren BESTEHENDE Zeile beim Schreiben scheiterte (NA3)
         for row in rows:
-            if not row.set_id:
-                row.set_id = PTCGO_TO_SETID.get(row.code) or abbr_to_id.get(row.code.upper())
+            ziel = row.set_id or PTCGO_TO_SETID.get(row.code) or abbr_to_id.get(row.code.upper())
+
+            def aktualisiere(row=row):
+                if not row.set_id:
+                    row.set_id = PTCGO_TO_SETID.get(row.code) or abbr_to_id.get(row.code.upper())
+                if row.set_id:
+                    _enrich(row, en_by_id.get(row.set_id), details.get(row.set_id, {}), de_by_id.get(row.set_id))
+
+            if not _versuche(db, f"Zeile {row.code!r}", aktualisiere):
+                # Die Zeile EXISTIERT — scheitert ihr Schreiben, darf der Folgeschritt
+                # (Neuanlage fehlender Sets) für dieselbe set_id keine zweite anlegen.
+                if ziel:
+                    gesperrt.add(ziel)
+                continue
             if row.set_id:
                 by_setid[row.set_id] = row
-                _enrich(row, en_by_id.get(row.set_id), details.get(row.set_id, {}), de_by_id.get(row.set_id))
                 updated += 1
 
         # ALLE TCGdex-Sets übernehmen, die noch keine Zeile haben
         for s in en:
             sid = s.id
-            if sid in excluded_set_ids:
+            if not _t(sid) or sid in excluded_set_ids:
                 continue  # Pocket-Set nicht anlegen
-            if sid in by_setid:
+            if sid in by_setid or sid in gesperrt:
                 continue
             d = details.get(sid, {})
-            ab = d.get("abbreviation") if isinstance(d.get("abbreviation"), dict) else {}
-            code = (ab.get("official") or "").strip().upper()
+            code = _kuerzel_official(d)
             if not code or code in used_codes:
                 code = sid  # eindeutiger Fallback
             if code in used_codes:
                 continue
             de_src = de_by_id.get(sid)
-            row = PokemonSet(code=code, name=(de_src.name if de_src and de_src.name else s.name) or sid, set_id=sid)
-            db.add(row)
+            ergebnis: dict = {}
+
+            def lege_an(s=s, d=d, sid=sid, code=code, de_src=de_src, ergebnis=ergebnis):
+                row = PokemonSet(code=code, name=(_t(de_src.name) if de_src and _t(de_src.name) else _t(s.name)) or sid,
+                                 set_id=sid)
+                db.add(row)
+                _enrich(row, s, d, de_src)
+                ergebnis["row"] = row
+
+            if not _versuche(db, f"Set {sid!r}", lege_an):
+                continue
             used_codes.add(code)
-            by_setid[sid] = row
-            _enrich(row, s, d, de_src)
+            by_setid[sid] = ergebnis["row"]
             created += 1
 
         # Nicht-westliche Regionen (JP …) additiv — eigene Sets/Nummernkreise.
         for region in EXTRA_REGIONS:
-            created += await _sync_region_sets(db, region, by_setid, used_codes)
+            created += await _sync_region_sets(db, region, by_setid, used_codes, frozenset(gesperrt))
 
         db.commit()
     finally:
