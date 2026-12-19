@@ -25,8 +25,13 @@
 #     abweichender Commit im Job fällt auf;
 #   - oberste Ebene nur name, permissions, concurrency, on, jobs (ein env: oder
 #     defaults: dort gälte für jeden Job);
-#   - Trigger `push` auf `branches: [main]` und `workflow_dispatch` vorhanden
-#     (ohne sie liefe der Job nie; Fremdprüfer #148).
+#   - der `on`-Block als POSITIVLISTE (#149): genau `push:` (einmal, mit
+#     `branches: [main]` einmal und höchstens einem `paths-ignore:` mit den
+#     zwei heutigen Mustern) und `workflow_dispatch:` (einmal); jede andere
+#     Zeile — andere Trigger, andere Schlüssel, andere Schreibweisen — ist rot
+#     (ohne diese Trigger liefe der Job nie; Fremdprüfer #148);
+#   - Job-Schlüssel: jeder, der `geheimnisse` enthält oder mit ?, ! oder einem
+#     Anführungszeichen beginnt, ist rot, außer dem einen `  geheimnisse:`.
 # Wer den Job ändern will, ändert ihn hier mit — das ist gewollt.
 #
 # GRENZE: Die Prüfung liest Zeilen, kein YAML. Ein YAML-Fehler an anderer Stelle,
@@ -69,12 +74,44 @@ pruefen() {  # $1 = Datei; Exit 0 grün, 1 rot
     # Oberste Ebene: nur bekannte Schlüssel (ein env: oder defaults: dort gälte
     # für jeden Job); Trigger push auf main und workflow_dispatch verlangt.
     /^[^ \t#]/ {
-      k = z; sub(/:.*/, "", k); oben = k
+      k = z; sub(/:.*/, "", k); oben = k; if (k == "on") onn++
       if (k !~ /^(name|permissions|concurrency|on|jobs)$/) { print "FEHLER: oberste Ebene: Schlüssel " k " nicht erlaubt"; rot = 1 }
     }
-    oben == "on" && z == "  push:" { push = 1 }
-    oben == "on" && push && z == "    branches: [main]" { haupt = 1 }
-    oben == "on" && z == "  workflow_dispatch:" { dispatch = 1 }
+    # Der `on`-Block als POSITIVLISTE (#149, NA1): Eine Negativliste („paths: ist
+    # rot“) ließ `"paths":`, `paths` mit Anführungszeichen (auch mit Leerzeichen vor dem Doppelpunkt), `? paths`, einen zweiten `push:`, ein
+    # doppeltes `branches` und `branches-ignore` durch. Erlaubt ist genau, was
+    # ci.yml heute trägt:
+    #   on:                      (die Zeile selbst, ohne Flow-Mapping dahinter)
+    #     push:                  genau einmal
+    #       branches: [main]     genau einmal
+    #       paths-ignore:        höchstens einmal, mit genau diesen Mustern
+    #         die zwei Muster *.md und .github/**/*.md als Listeneinträge
+    #     workflow_dispatch:     genau einmal
+    # Jede andere Zeile im `on`-Block — andere Trigger, andere Schlüssel unter
+    # push, jede andere Schreibweise — ist rot.
+    oben == "on" && z != "" && z != "on:" {
+      if (z ~ /^  [^ \t]/) {
+        trig = z
+        if (z == "  push:") pushn++
+        else if (z == "  workflow_dispatch:") dispn++
+        else { print "FEHLER: Trigger nicht erlaubt: " z; rot = 1 }
+      } else if (trig == "  push:" && z ~ /^    [^ \t]/) {
+        if (z == "    branches: [main]") brn++
+        else if (z == "    paths-ignore:") pin++
+        else { print "FEHLER: Schlüssel unter push nicht erlaubt: " z; rot = 1 }
+      } else if (trig == "  push:" && pin && (z == "      - '"'"'*.md'"'"'" || z == "      - '"'"'.github/**/*.md'"'"'")) {
+        pmust++
+      } else { print "FEHLER: Zeile im on-Block nicht erlaubt: " z; rot = 1 }
+    }
+    oben == "on" && /^[^ \t#]/ && z != "on:" { print "FEHLER: on: mit Inhalt in derselben Zeile (Flow-Mapping): " z; rot = 1 }
+    # Job-Schlüssel (#149): Jeder Schlüssel, der geheimnisse enthält oder mit ?,
+    # ! oder einem Anführungszeichen beginnt, ist rot — außer genau dem einen
+    # `  geheimnisse:`. YAML kennt für denselben Schlüssel viele Schreibweisen
+    # (`? geheimnisse`, `!!str geheimnisse:`); ein zweiter Job gleichen Namens
+    # ersetzte den geprüften.
+    oben == "jobs" && z ~ /^  [^ \t]/ && z != "  geheimnisse:" && (tolower(z) ~ /geheimnisse/ || z ~ /^  [?!"'\'']/) {
+      print "FEHLER: Job-Schlüssel nicht erlaubt: " z; rot = 1
+    }
     # Der Block des Jobs: von seiner Kopfzeile bis zum nächsten Job.
     oben == "jobs" && z ~ /^  [^ \t]/ { im = (z ~ /^  ["'\'']?geheimnisse["'\'']?[ \t]*:/); if (im) jobs++ }
     im && z != "" {
@@ -86,8 +123,10 @@ pruefen() {  # $1 = Datei; Exit 0 grün, 1 rot
     END {
       if (jobs != 1) { print "FEHLER: " jobs + 0 " Jobs namens geheimnisse (verlangt: genau einer)"; rot = 1 }
       if (jobs == 1 && i < n) { print "FEHLER: Job geheimnisse endet nach Zeile " i " von " n; rot = 1 }
-      if (!push || !haupt) { print "FEHLER: Trigger push auf main fehlt"; rot = 1 }
-      if (!dispatch) { print "FEHLER: Trigger workflow_dispatch fehlt"; rot = 1 }
+      if (pushn != 1 || brn != 1) { print "FEHLER: Trigger push auf main fehlt oder kommt mehrfach vor (push " pushn + 0 "x, branches " brn + 0 "x)"; rot = 1 }
+      if (pin > 1) { print "FEHLER: paths-ignore mehrfach unter push"; rot = 1 }
+      if (onn != 1) { print "FEHLER: " onn + 0 " oberste on:-Blöcke (verlangt: genau einer)"; rot = 1 }
+      if (dispn != 1) { print "FEHLER: Trigger workflow_dispatch fehlt oder kommt mehrfach vor"; rot = 1 }
       exit rot
     }' "$1"
 }
@@ -132,6 +171,23 @@ if [ "${1:-}" = --selbstprobe ]; then
   verstuemmelt "push-Trigger entfernt" 's/^  push:$/  pull_request:/'
   verstuemmelt "workflow_dispatch entfernt" '/^  workflow_dispatch:/d'
   verstuemmelt "zweiter checkout vor dem Scan" 's/^(      )- name: Historie scannen/\1- uses: actions\/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1\n&/'
+  verstuemmelt "Job-Schlüssel mit ?"       's/^  web:/  ? geheimnisse\n    runs-on: ubuntu-latest\n&/'
+  verstuemmelt "Job-Schlüssel mit !!str"   's/^  web:/  !!str geheimnisse:\n    runs-on: ubuntu-latest\n&/'
+  verstuemmelt "Job-Schlüssel in Anführungszeichen" 's/^  web:/  "geheimnisse-x":\n    runs-on: ubuntu-latest\n&/'
+  verstuemmelt "branches main nur unter pull_request" 's/^    branches: \[main\]/    branches: [dev]/; s/^  workflow_dispatch:/  pull_request:\n    branches: [main]\n&/'
+  verstuemmelt "paths unter push"          's/^    paths-ignore:/    paths:/'
+  verstuemmelt "paths in Anführungszeichen unter push" 's/^    branches: \[main\]/&\n    "paths": [x]/'
+  verstuemmelt "paths mit Leerzeichen vor dem Doppelpunkt" "s/^    branches: \\[main\\]/&\\n    'paths' : [x]/"
+  verstuemmelt "paths als ? -Schlüssel unter push" 's/^    branches: \[main\]/&\n    ? paths\n    : [x]/'
+  verstuemmelt "zweiter push-Trigger"      's/^  workflow_dispatch:/  push:\n    branches: [dev]\n&/'
+  verstuemmelt "branches doppelt"          's/^    branches: \[main\]/&\n    branches: [dev]/'
+  verstuemmelt "branches-ignore neben branches" 's/^    branches: \[main\]/&\n    branches-ignore: [dev]/'
+  verstuemmelt "tags unter push"           's/^    branches: \[main\]/&\n    tags: [x]/'
+  verstuemmelt "fremdes Muster in paths-ignore" "s/^      - '\\*\\.md'/&\\n      - 'src\\/**'/"
+  verstuemmelt "on als Flow-Mapping"       's/^on:$/on: {push: {branches: [main]}, workflow_dispatch: {}}/'
+  verstuemmelt "pull_request-Trigger"      's/^  workflow_dispatch:/  pull_request:\n&/'
+  verstuemmelt "zweiter oberster on-Block"  's/^jobs:/on:\n  workflow_dispatch:\n&/'
+  verstuemmelt "Job-Schlüssel in Großschreibung" 's/^  web:/  Geheimnisse:\n    runs-on: ubuntu-latest\n&/'
   echo "ci-geheimnisse-pruefen Selbstprobe grün: $n Verstümmelungen erkannt"
   exit 0
 fi

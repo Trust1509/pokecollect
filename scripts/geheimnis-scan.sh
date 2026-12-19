@@ -16,7 +16,9 @@
 # Ausgabe, der Wert nie). Exit 2: Aufruf- oder Werkzeugfehler — Docker nicht
 # erreichbar, git scheitert, gitleaks bricht ab, Konfiguration fehlt oder hat
 # keine Standardregeln, ein Tag zeigt (auch über andere Tags) auf etwas anderes
-# als einen Commit. Der Hook lehnt bei 1 UND 2 ab: Ein Scanner, der nicht lief,
+# als einen Commit, eine Commit- oder Tag-Nachricht, die sich nicht treu lesen
+# lässt (Kodierung unbekannt, Umwandlung scheitert, NUL, ungültiges UTF-8; #149).
+# Der Hook lehnt bei 1 UND 2 ab: Ein Scanner, der nicht lief,
 # ist kein grüner Scanner.
 #
 # EIN Weg für beide Modi: git baut auf dem Host einen Patch aus Nachrichten und
@@ -76,6 +78,11 @@ fehler() { echo "Geheimnis-Scan: Werkzeugfehler — $1" >&2; exit 2; }
 # darf sie lesen.
 docker info >/dev/null 2>&1 < /dev/null || fehler "Docker ist nicht erreichbar. Ohne Scan kein Push; bewusst ohne Scan nur mit --no-verify, dann prüft erst die CI."
 
+# iconv wandelt Nachrichten in anderen Kodierungen um (#149): Fehlt es, kann der
+# Scan sie nicht treu lesen — Werkzeugfehler, nie grün. Git Bash (libiconv),
+# ubuntu-latest (glibc) und die Gate-Läufe auf dem Host haben es.
+command -v iconv >/dev/null 2>&1 || fehler "iconv fehlt — Commit-Nachrichten in anderen Kodierungen ließen sich nicht treu prüfen"
+
 # Eine Konfiguration ohne Standardregeln (leer, nur ein Titel) liefe mit null
 # Regeln und meldete „kein Fund“ (Blindprüfer #115, gemessen).
 konfiguration_pruefen() {
@@ -112,15 +119,155 @@ NACHRICHT_AWK='
 # i18n.logOutputEncoding=UTF-16 kodierte die Marken um, und alle
 # Commit-Nachrichten fielen aus dem Patch (Gegenprüfer #148, gemessen) — daher
 # --encoding=UTF-8.
+# Nachrichten werden ROH und TREU gelesen (#149, NA1/NA2). `%B` ist keine
+# Rohnachricht: Bei `encoding UTF-16LE` im Kopf gab git `%B` je nach Länge leer
+# oder nur bis zum ersten NUL (gemessen mit git 2.55.0.windows.3: bei GERADER
+# Länge leer — je nach git-Version kann das kippen), `git cat-file commit`
+# zeigt die Nachricht intakt. Regel, nicht Einzelfälle: Jeder Commit im Bereich
+# wird entweder TREU gescannt oder der Lauf lehnt ab (Exit 2, „Nachricht nicht
+# prüfbar“) — nie still grün.
+#
+# EINE Entscheidung je Commit, an EINER Stelle (NA2): Der awk-Durchlauf über die
+# Rohbytes liest den Kodierungs-Kopf genau einmal, normalisiert ihn (Leerraum
+# außen weg, Groß/klein und Bindestrich egal) und schreibt je Commit EINE Zeile
+# nach entsch.txt:
+#     <sha> utf8 <Kopflänge>              Nachricht ist UTF-8 (kein Kopf oder UTF-8)
+#     <sha> wandeln <Kopflänge> <Name>    andere Kodierung, Name ohne Leerraum
+#     <sha> ablehnen 0 <Grund>            leerer Name, Leerraum/Sonderzeichen im Namen
+# Alle späteren Schritte lesen nur diese Datei; keiner parst den Kopf neu (zwei
+# Parser entschieden „UTF-8 “ mit Leerraum verschieden: awk „anders kodiert“,
+# `read` „UTF-8“ — UTF-16 und IBM037 mit Geheimnis liefen grün). Die Kopflänge
+# zählt derselbe awk in Bytes; body_roh schneidet damit den Rumpf — nirgends
+# trennen sed/grep Kopf und Rumpf (sed in Git Bash entfernt CR vor LF).
+#   - Rohfassung: die Bytes aus `git cat-file --batch`, NUL → \001, CR → \002
+#     VOR dem Lesen, damit kein awk sie verschluckt (gawk unter Git Bash liest im
+#     Textmodus und entfernt \r vor \n; das verschob die Byte-Zählung je CRLF).
+#     Die \002 fallen danach weg (wie schon der Textmodus es tat).
+#   - Treue Fassung (art wandeln): `iconv -f <Name> -t UTF-8`, diese Fassung wird
+#     zusätzlich gescannt („Commit-Nachricht, umgewandelt“). Dazu, wenn die
+#     Rohnachricht NUL enthält, die Fassung MIT ENTFERNTEN NUL („Commit-
+#     Nachricht, ohne NUL“): ASCII in UTF-16/32 jeder Bytereihenfolge wird so
+#     lesbar, auch bei falschem Kopf (`UTF-16BE` auf UTF-16LE-Bytes gibt
+#     Kauderwelsch, aber ohne NUL steht der Wert da).
+#   - Ablehnen (Exit 2) für JEDEN Commit, nach der Entscheidung: art ablehnen;
+#     Umwandlung scheitert (Name unbekannt, unvollständig); die umgewandelte
+#     Fassung enthält NUL; art utf8, aber kein gültiges UTF-8 oder NUL.
+# Kein Stück davon hängt von `%B`: git log liefert nur die Commit-Liste (und den
+# Diff).
+body_roh() {  # $1 = Commit, $2 = Länge des Kopfs in Bytes (aus entsch.txt); Rohbytes der Nachricht nach stdout
+  git cat-file commit "$1" > "$T/c.bin" < /dev/null || fehler "git cat-file commit $1 scheiterte"
+  tail -c +$(($2 + 1)) "$T/c.bin" || fehler "tail scheiterte"
+}
+hat_nul() { tr -d '\000' < "$1" | cmp -s - "$1" && return 1; return 0; }   # 0 = enthält NUL
+nicht_pruefbar() { fehler "Commit $1: Nachricht nicht prüfbar ($2) — Nachricht in UTF-8 neu schreiben"; }
+
 patch_bauen() {
   ziel=$1; shift
   git -c core.quotePath=false -c log.showRoot=true log -p --diff-merges=first-parent --text -U0 --no-color \
       --no-ext-diff --no-textconv --no-relative --src-prefix=a/ --dst-prefix=b/ --encoding=UTF-8 \
-      --format="$MARKE %H%n%B%n$MARKE ENDE" "$@" > "$T/log.txt" \
+      --format="$MARKE %H" "$@" > "$T/log.txt" \
     || fehler "git log scheiterte"
-  awk -v m="$MARKE" -v art="Commit-Nachricht" "$NACHRICHT_AWK"'
+  # Die Commits, die git log zeigt (die Standardeingabe ist verbraucht — ein
+  # zweites git log hätte sie nicht mehr).
+  LC_ALL=C awk -v m="$MARKE" 'index($0, m " ") == 1 { split($0, f, " "); print f[2] }' \
+      "$T/log.txt" > "$T/hashes.txt" || fehler "awk (Commit-Liste)"
+  git cat-file --batch < "$T/hashes.txt" > "$T/roh.bin" || fehler "git cat-file --batch scheiterte"
+  tr '\000\r' '\001\002' < "$T/roh.bin" > "$T/roh.txt" || fehler "tr scheiterte"
+  # Rohrumpf je Commit in der Form der Marken: „MARKE <sha>“, Rumpf, „MARKE ENDE“;
+  # dazu u8.txt (nur die Rümpfe der Commits mit Entscheidung utf8, für die
+  # UTF-8-Prüfung) und entsch.txt (die Entscheidung, siehe oben). Gezählt wird
+  # nach Bytes; die Objekte müssen in der Reihenfolge der Commit-Liste kommen
+  # und genau aufgehen.
+  : > "$T/entsch.txt"; : > "$T/rumpf.txt"; : > "$T/u8.txt"
+  LC_ALL=C awk -v m="$MARKE" -v ausg="$T/rumpf.txt" -v u8="$T/u8.txt" -v ent="$T/entsch.txt" '
+    function trim(s) { gsub(/^[ \t\001\002]+/, "", s); gsub(/[ \t\001\002]+$/, "", s); return s }
+    function entscheide(   d, n) {
+      art = "utf8"; arg = ""
+      if (!hat_enc) return
+      d = trim(enc)
+      if (d == "") { art = "ablehnen"; arg = "leerer Kodierungs-Kopf"; return }
+      if (d !~ /^[A-Za-z0-9._:+-]+$/) { art = "ablehnen"; arg = "Kodierungsname mit Leerraum oder Sonderzeichen"; return }
+      n = toupper(d); gsub(/[-_]/, "", n)
+      if (n != "UTF8") { art = "wandeln"; arg = d }
+    }
+    function kopf_ende() {
+      entscheide(); kopf = 0
+      printf "%s %s %d %s\n", h, art, (art == "ablehnen" ? 0 : hl), arg > ent
+      uf = (art == "utf8")
+    }
+    NR == FNR { erw[++nerw] = $1; next }
+    zustand == "trenn" { zustand = ""; next }
+    zustand == "" {
+      if (NF != 3 || $2 != "commit" || $3 !~ /^[0-9]+$/ || $1 != erw[nobj + 1]) {
+        print "Objekt " $1 " lässt sich nicht lesen: " $0 > "/dev/stderr"; bad = 1; exit 3
+      }
+      nobj++; h = $1; rest = $3; kopf = 1; hl = 0; hat_enc = 0; uf = 0; print m " " h > ausg; zustand = "inhalt"; next
+    }
+    {
+      rest -= length($0) + 1
+      if (kopf) {
+        hl += length($0) + 1
+        if ($0 == "") kopf_ende()
+        else if (index($0, "encoding ") == 1 && !hat_enc) { hat_enc = 1; enc = substr($0, 10) }
+      } else { print > ausg; if (uf) print > u8 }
+      if (rest <= 0) { if (kopf) kopf_ende(); print m " ENDE" > ausg; zustand = (rest == 0 ? "trenn" : "") }
+    }
+    END { if (bad) exit 3; if (zustand != "" || nobj != nerw) { print "Objektstrom endet unvollständig (" nobj " von " nerw ")" > "/dev/stderr"; exit 3 } }' \
+      "$T/hashes.txt" "$T/roh.txt" || fehler "Rohnachrichten nicht lesbar"
+  # 1. Abgelehnt schon bei der Entscheidung.
+  while read -r h art kl rest; do
+    [ "$art" != ablehnen ] || nicht_pruefbar "$h" "$rest"
+  done < "$T/entsch.txt"
+  # 2. Entscheidung utf8: gültiges UTF-8 und kein NUL (schnell über alle, einzeln
+  #    erst bei einem Treffer, um den Commit zu nennen).
+  if ! iconv -f UTF-8 -t UTF-8 < "$T/u8.txt" > /dev/null 2>&1; then
+    while read -r h art kl rest; do
+      [ "$art" = utf8 ] || continue
+      body_roh "$h" "$kl" > "$T/b.bin"
+      iconv -f UTF-8 -t UTF-8 < "$T/b.bin" > /dev/null 2>&1 || nicht_pruefbar "$h" "kein gültiges UTF-8, kein Kodierungs-Kopf"
+    done < "$T/entsch.txt"
+    fehler "UTF-8-Prüfung schlug an, aber kein einzelner Commit wurde gefunden"
+  fi
+  if hat_nul "$T/roh.bin"; then
+    while read -r h art kl rest; do
+      [ "$art" = utf8 ] || continue
+      body_roh "$h" "$kl" > "$T/b.bin"
+      ! hat_nul "$T/b.bin" || nicht_pruefbar "$h" "enthält NUL, Kodierung UTF-8"
+    done < "$T/entsch.txt"
+  fi
+  # 3. Entscheidung wandeln: nach UTF-8 umwandeln (gültig, kein NUL), Fassung
+  #    zusätzlich scannen; enthält die Rohnachricht NUL, auch die Fassung ohne NUL.
+  : > "$T/umgew.txt"
+  while read -r h art kl enc; do
+    [ "$art" = wandeln ] || continue
+    body_roh "$h" "$kl" > "$T/b.bin"
+    iconv -f "$enc" -t UTF-8 < "$T/b.bin" > "$T/b.utf8" 2> /dev/null \
+      || nicht_pruefbar "$h" "Kodierung '$enc' unbekannt oder Umwandlung scheitert"
+    ! hat_nul "$T/b.utf8" || nicht_pruefbar "$h" "umgewandelte Fassung enthält NUL"
+    iconv -f UTF-8 -t UTF-8 < "$T/b.utf8" > /dev/null 2>&1 || nicht_pruefbar "$h" "umgewandelte Fassung ist kein gültiges UTF-8"
+    { echo "$MARKE =$h"; cat "$T/b.utf8"; echo; echo "$MARKE ENDE"; } >> "$T/umgew.txt"
+    if hat_nul "$T/b.bin"; then
+      tr -d '\000' < "$T/b.bin" > "$T/b.nonul" || fehler "tr scheiterte"
+      { echo "$MARKE ~$h"; cat "$T/b.nonul"; echo; echo "$MARKE ENDE"; } >> "$T/umgew.txt"
+    fi
+  done < "$T/entsch.txt"
+  cat "$T/rumpf.txt" "$T/umgew.txt" > "$T/bloecke.txt" || fehler "cat scheiterte"
+  LC_ALL=C awk -v m="$MARKE" -v art="Commit-Nachricht" '
+    FILENAME == ARGV[1] {
+      if ($0 == m " ENDE") { rin = 0; next }
+      if (index($0, m " ") == 1) { split($0, f, " "); k = f[2]; rin = 1; txt[k] = ""; next }
+      if (rin) { gsub(/\002/, ""); txt[k] = txt[k] "+" $0 "\n" }
+      next
+    }
+    index($0, m " ") == 1 {
+      split($0, f, " "); h = f[2]
+      print "commit " h; print "+++ b/(" art ")"; printf "%s", txt[h]
+      if (("=" h) in txt) { print "+++ b/(" art ", umgewandelt)"; printf "%s", txt["=" h] }
+      if (("~" h) in txt) { print "+++ b/(" art ", ohne NUL)"; printf "%s", txt["~" h] }
+      next
+    }
     /^\+\+\+ / { print; next }
-    /^\+/ { print }' "$T/log.txt" > "$ziel" || fehler "awk scheiterte"
+    /^\+/ { print }' "$T/bloecke.txt" "$T/log.txt" > "$ziel" || fehler "awk scheiterte"
 }
 
 # tag_kette <ziel> <sha eines Tag-Objekts>: hängt die Nachricht dieses Tags und
@@ -139,6 +286,10 @@ tag_kette() {
   while :; do
     echo "$obj" >> "$T/tags-gelesen.txt" || fehler "Tag-Liste nicht schreibbar"
     { echo "$MARKE $obj"; git cat-file tag "$obj" || fehler "git cat-file tag $obj"; echo "$MARKE ENDE"; } > "$T/tag.txt" < /dev/null
+    # Ein Tag hat keinen Kodierungs-Kopf (= UTF-8): NUL oder ungültiges UTF-8
+    # ließe sich nicht treu prüfen — ablehnen (#149, NA1).
+    if hat_nul "$T/tag.txt"; then fehler "Tag $obj: Nachricht nicht prüfbar (enthält NUL) — Nachricht in UTF-8 neu schreiben"; fi
+    iconv -f UTF-8 -t UTF-8 < "$T/tag.txt" > /dev/null 2>&1 || fehler "Tag $obj: Nachricht nicht prüfbar (kein gültiges UTF-8) — Nachricht in UTF-8 neu schreiben"
     awk -v m="$MARKE" -v art="Tag-Nachricht" "$NACHRICHT_AWK" "$T/tag.txt" >> "$ziel" || fehler "awk (Tag)"
     # Zeile 1 ist die Marke, Zeile 2 der Kopf `object <sha>` des Tags.
     obj=$(sed -n '2s/^object \([0-9a-f]*\)$/\1/p' "$T/tag.txt")

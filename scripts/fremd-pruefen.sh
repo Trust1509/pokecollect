@@ -79,25 +79,143 @@
 # den Stapel selbst ab.
 #
 # Rechner-Sperre: nimmt der Aufrufer (schwerer Lauf, Schwellen-Inventar).
-# Exit: 0 grün · 1 Tests/Bau rot · 2 Aufruf/Auszug · 3 Bau-/Abhängigkeitsdatei weicht ab · 4 Netzprobe
+# Exit — vollständige Tabelle; jeder Ausgang des Skripts steht hier:
+#   0   grün (zählt erst nach dem Lesen des ganzen Diffs, siehe oben)
+#   1   der FREMDE Code ist rot: sein Bau, seine Tests, Lint, Was-ist-neu, sein
+#       Stapel startet nicht — nur grün/rot, nie aus dem Exit-Code des fremden
+#       Codes abgeleitet (er kann mit `os._exit(125)` beliebige Codes liefern)
+#   2   Aufruf oder Auszug (Links, Filter, fremde .gitattributes, Sonderzeichen,
+#       fehlender FREMD_PROBE_LAN); auch: das Compose-Projekt <projekt> gibt es
+#       schon (der bestehende Stapel bleibt unberührt); eine vertraute Datei
+#       lässt sich nicht an der Installationszeile teilen (Dockerfile geändert)
+#   3   Bau-/Abhängigkeitsdatei weicht von der vertrauten Kopie ab
+#   4   Netzprobe: die MESSUNG weicht ab (etwas ist erreichbar, das gesperrt
+#       sein muss) — Läuft die Probe gar nicht, ist das 5
+#   5   Infrastruktur, aus EIGENEN Schritten und NUR VOR dem ersten Start fremden
+#       Codes: Docker nicht erreichbar, vertrauter Bau scheitert, Postgres kommt
+#       nicht hoch, Docker-Fehler bei der Probe, und jeder unerwartete Abbruch
+#       unter `set -e` (git/tar/mktemp …, per trap, ab Zeile 1) — kein Urteil über
+#       den fremden Code. Nach dem Start fremden Codes (Gate 0 bzw. Bau der
+#       Stapel-Abbilder) wird aus jedem 5 eine 1: Der fremde Code läuft im
+#       Namensraum der DB und kann sie beenden; ein danach scheiternder eigener
+#       Schritt ist nicht als Infrastruktur belegbar
+#   130 Abbruch (INT/TERM)
+# Kein Ausgang endet mit 0, ohne dass alles gelaufen ist (fail-closed).
 set -eu
 export MSYS_NO_PATHCONV=1
+# Jeder GEPLANTE Ausgang geht über ende()/fehler(); alles andere unter `set -e`
+# (ein git, tar oder mktemp, das scheitert) trifft der EXIT-Trap und wird
+# Exit 5 — nie ein Code, der wie ein Urteil über den fremden Code aussieht. Trap
+# und Aufräumen stehen GANZ OBEN (NA2), damit das ab der ersten Zeile gilt.
+# EXIT-LOGIK-ANFANG
+GEPLANT=""
+ARBEIT=""; BAUM=""; ABBILDER=""; STAPEL_OFFEN=""; PROBE_N=0; PROJEKT=""; K=""; LAUF=""; LEER_GIT=""
+# Ab dem ersten Start fremden Codes ist ein Scheitern eines eigenen Schritts
+# nicht mehr als Infrastruktur belegbar: Der fremde Code läuft im Namensraum der
+# Datenbank, mit Superuser-Rechten dort, und kann sie beenden (`COPY … TO
+# PROGRAM 'kill -TERM 1'`), womit der nächste eigene docker run scheitert (NA2).
+# Dann gilt rot (1), nicht 5.
+FREMD_GESTARTET=""
+ende() {
+  _code=$1
+  if [ "$_code" = 5 ] && [ -n "$FREMD_GESTARTET" ]; then
+    echo "   (Exit 5 → 1: ein eigener Schritt scheiterte, nachdem fremder Code gelaufen war — nicht als Infrastruktur belegbar)" >&2
+    _code=1
+  fi
+  GEPLANT=1; exit "$_code"
+}
+fehler() { echo "FEHLER: $1" >&2; ende "${2:-2}"; }
+# Docker selbst nicht erreichbar? Dann ist ein gescheiterter Schritt Infrastruktur.
+docker_da() { docker info >/dev/null 2>&1; }
+# Ein Schritt am FREMDEN Code ist gescheitert: rot (1). Der Exit-Code des fremden
+# Codes geht nie ein. (Läuft schon fremder Code, gibt es keine Infrastruktur-
+# Unterscheidung mehr, siehe ende().)
+rot_oder_infra() {  # $1 = Text
+  echo "✗ $1"; ende 1
+}
+# EXIT-LOGIK-ENDE
+# Jeder Container dieses Laufs heißt "$K-…" UND trägt das Label (Probe,
+# Datenbank, Gate 0, pytest, Lint, Was-ist-neu): Aufräumen entfernt sie PER
+# LABEL, auch einen, den ein Abbruch (INT/TERM) hinter dem schon beendeten
+# docker-Client zurückließ. -v: auch die anonymen Volumes des Postgres-Abbilds.
+aufraeumen() {
+  rc=$?
+  # Ein Stapel, der nicht bis zur bestandenen Messung kam, läuft nicht weiter.
+  if [ -n "$STAPEL_OFFEN" ]; then
+    echo "── Stapel $PROJEKT nicht bestätigt — wird abgebaut" >&2
+    compose "$PROJEKT" down -v --remove-orphans >/dev/null 2>&1 || true
+    docker rmi "$PROJEKT-api" "$PROJEKT-web" >/dev/null 2>&1 || true
+  fi
+  if [ -n "$LAUF" ]; then
+    _ids="$(docker ps -aq --filter "label=pokecollect-fremd-lauf=$LAUF" 2>/dev/null || true)"
+    # shellcheck disable=SC2086
+    [ -z "$_ids" ] || docker rm -fv $_ids >/dev/null 2>&1 || true
+  fi
+  # shellcheck disable=SC2086
+  [ -z "$ABBILDER" ] || docker rmi $ABBILDER >/dev/null 2>&1 || true
+  [ -z "$ARBEIT" ] || rm -rf "$ARBEIT"
+  [ -z "$LEER_GIT" ] || rm -rf "$LEER_GIT"
+  # Ungeplanter Abbruch unter `set -e`: Infrastruktur (5), nie der rohe Code.
+  if [ "$rc" -ne 0 ] && [ -z "$GEPLANT" ]; then
+    echo "FEHLER: unerwarteter Abbruch (Exit $rc) — Infrastruktur, kein Urteil über den fremden Code" >&2
+    ende 5
+  fi
+}
+trap aufraeumen EXIT
+trap 'GEPLANT=1; exit 130' INT TERM
+# GIT-ABSCHOTTUNG-ANFANG
 # Geerbte GIT_*-Umgebung abschotten (wie scripts/gates.sh, Panel #116): Mit
 # einem geerbten GIT_DIR läsen ls-tree, archive und der .gitattributes-
 # Vergleich ein ANDERES Repo — gemessen: „keine Filter" gemeldet, der Filter
-# lief 215-mal auf dem Host (Blindprüfer #152 NA1).
-unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY \
-  GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_COMMON_DIR GIT_CEILING_DIRECTORIES \
-  GIT_NAMESPACE GIT_CONFIG GIT_CONFIG_PARAMETERS GIT_CONFIG_COUNT 2>/dev/null || true
+# lief 215-mal auf dem Host (Blindprüfer #152 NA1). ALLE GIT_*-Variablen der
+# Umgebung fallen weg, nicht eine feste Liste (#154): GIT_CONFIG_GLOBAL auf eine
+# fremde Datei mit core.attributesFile und einem Filter ließ `git archive` den
+# Filter auf dem Host ausführen (gemessen); ebenso GIT_CONFIG_SYSTEM,
+# GIT_CONFIG_NOSYSTEM, GIT_CONFIG_KEY_<n>, GIT_EXEC_PATH …
+for _v in $(env | sed -n 's/^\(GIT_[A-Za-z0-9_]*\)=.*/\1/p'); do
+  unset "$_v"
+done
+unset _v
+# Danach lädt git trotzdem $XDG_CONFIG_HOME/git/config bzw. $HOME/.gitconfig und
+# die Systemdatei (NA1, gemessen: core.attributesFile + filter.*.smudge dort
+# lief beim `git archive` auf dem Host). Beide ausschalten. Das Skript braucht
+# aus der globalen Konfiguration nichts: git liest nur das eigene Repo
+# (Besitzer = der Aufrufer), Zeilenenden regelt die eigene .gitattributes.
+GIT_CONFIG_NOSYSTEM=1
+GIT_CONFIG_GLOBAL=/dev/null
+export GIT_CONFIG_NOSYSTEM GIT_CONFIG_GLOBAL
+# GIT-ABSCHOTTUNG-ENDE
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 MODUS="${1:-}"
+LEER_GIT="$(mktemp -d)"
 
+# GIT-SAUBER-ANFANG
+# Jeder git-Aufruf dieses Skripts läuft über git_sauber, mit einer Umgebung aus
+# einer POSITIVLISTE (NA2), nicht mit einer gefilterten: Git für Windows liest
+# Umgebungsvariablen ohne Rücksicht auf Groß-/Kleinschreibung (`git_dir=…`,
+# `git_config_count`/`_key_`/`_value_` wirkten wie ihre Großschreibung und ließen
+# einen Filter auf dem Host laufen — die GIT_*-Schleife oben sah sie nicht). Also
+# env -i und nur das, was nötig ist (jede Variable gemessen):
+#   PATH            git findet seine Hilfsprogramme und tar/sh über PATH
+#   HOME, XDG_CONFIG_HOME  auf einen leeren Wegwerf-Ordner: sonst läse git
+#                   $XDG_CONFIG_HOME/git/{config,attributes} und
+#                   $HOME/.gitconfig, $HOME/.config/git/attributes
+#   GIT_CONFIG_NOSYSTEM=1, GIT_CONFIG_GLOBAL=/dev/null  keine System-/Globalkonfiguration
+# Weder SYSTEMROOT noch TEMP/TMP sind nötig (gemessen: ls-tree, archive, diff,
+# merge-base, rev-parse unter Git for Windows 2.55 laufen mit nur PATH+HOME).
+# Dazu core.attributesFile=/dev/null: die globale Attributdatei (export-ignore,
+# filter=) wirkt nicht.
+git_sauber() {
+  env -i PATH="$PATH" HOME="$LEER_GIT" XDG_CONFIG_HOME="$LEER_GIT" \
+    GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
+    git -c core.attributesFile=/dev/null "$@"
+}
+# GIT-SAUBER-ENDE
 hp() { if command -v cygpath >/dev/null 2>&1; then cygpath -w "$1"; else printf '%s' "$1"; fi; }
-fehler() { echo "FEHLER: $1" >&2; exit "${2:-2}"; }
 # git.exe bekommt wegen MSYS_NO_PATHCONV keine umgewandelten Pfade — darum
 # der Windows-Pfad (gemessen 08.12.2026: `git -C /c/…` fand das Repo nicht).
-g() { git -C "$(hp "$ROOT")" "$@"; }
+g() { git_sauber -C "$(hp "$ROOT")" "$@"; }
 
 projekt_pruefen() {
   case "$1" in pokecollect-fremd-*) ;; *)
@@ -113,12 +231,13 @@ compose() {  # $1 = Projekt, Rest = Compose-Befehl; immer die VERTRAUTEN Dateien
 }
 
 case "$MODUS" in
-  gates|stapel) ;;
+  gates|stapel) docker_da || fehler "Docker nicht erreichbar" 5 ;;
   abbau)
     PROJEKT="${2:-}"; projekt_pruefen "$PROJEKT"
-    compose "$PROJEKT" down -v --remove-orphans
+    docker_da || fehler "Docker nicht erreichbar" 5
+    compose "$PROJEKT" down -v --remove-orphans || fehler "Abbau von $PROJEKT scheiterte" 5
     docker rmi "$PROJEKT-api" "$PROJEKT-web" >/dev/null 2>&1 || true
-    exit 0 ;;
+    ende 0 ;;
   *) fehler "Aufruf: sh scripts/fremd-pruefen.sh gates <sha> | stapel <sha> <projekt> | abbau <projekt>" ;;
 esac
 
@@ -127,28 +246,29 @@ case "$SHA_ARG" in ""|-*) fehler "<sha> fehlt oder beginnt mit '-'" ;; esac
 SHA="$(g rev-parse --verify --quiet "$SHA_ARG^{commit}")" \
   || fehler "<sha> '$SHA_ARG' ist hier kein Commit — vorher holen (git fetch …)"
 PROJEKT=""
-if [ "$MODUS" = stapel ]; then PROJEKT="${3:-}"; projekt_pruefen "$PROJEKT"; fi
+if [ "$MODUS" = stapel ]; then
+  PROJEKT="${3:-}"; projekt_pruefen "$PROJEKT"
+  # Gibt es das Compose-Projekt schon (Container, Volumes oder Netze mit seinem
+  # Label), bricht der Lauf ab, BEVOR er etwas anfasst: `up` und der Abbau bei
+  # einer verfehlten Messung träfen sonst den bestehenden Stapel (#154).
+  _etikett="label=com.docker.compose.project=$PROJEKT"
+  _da="$(docker ps -aq --filter "$_etikett" 2>/dev/null)" \
+    && _da="$_da$(docker volume ls -q --filter "$_etikett" 2>/dev/null)" \
+    && _da="$_da$(docker network ls -q --filter "$_etikett" 2>/dev/null)" \
+    || fehler "docker scheiterte — Stapel-Kollision nicht prüfbar" 5
+  [ -z "$_da" ] || fehler "Das Compose-Projekt $PROJEKT gibt es schon — anderer Name, oder erst: sh scripts/fremd-pruefen.sh abbau $PROJEKT (nichts angefasst)" 2
+fi
 
 # ── Aufräumen: alles mit Lauf-Kennung, auch bei Abbruch ─────────────────────
 ID="$(date +%s)-$$"
 K="pokecollect-fremd-$ID"           # Präfix für Container und Zwischen-Abbilder
+# Je Lauf ein zufälliger Wert als Label an JEDEM Container: Aufräumen entfernt
+# nur Container mit DIESEM Wert, nicht alles, was zufällig das Namenspräfix
+# trägt (NA1).
+LAUF="$(head -c 12 /dev/urandom | od -An -tx1 | tr -d ' \n')"
+[ -n "$LAUF" ] || fehler "Zufallswert für die Lauf-Kennung fehlt" 5
 ARBEIT="$(mktemp -d)"
 BAUM="$ARBEIT/baum"
-DB=""; ABBILDER=""; STAPEL_OFFEN=""
-aufraeumen() {
-  # Ein Stapel, der nicht bis zur bestandenen Messung kam, läuft nicht weiter.
-  if [ -n "$STAPEL_OFFEN" ]; then
-    echo "── Stapel $PROJEKT nicht bestätigt — wird abgebaut" >&2
-    compose "$PROJEKT" down -v --remove-orphans >/dev/null 2>&1 || true
-    docker rmi "$PROJEKT-api" "$PROJEKT-web" >/dev/null 2>&1 || true
-  fi
-  [ -z "$DB" ] || docker rm -f "$DB" >/dev/null 2>&1 || true
-  # shellcheck disable=SC2086
-  [ -z "$ABBILDER" ] || docker rmi $ABBILDER >/dev/null 2>&1 || true
-  rm -rf "${ARBEIT:?}"
-}
-trap aufraeumen EXIT
-trap 'exit 130' INT TERM
 
 # ── 0. Auszug: erst den Baum lesen, dann selbst auspacken ───────────────────
 LISTE="$ARBEIT/ls-tree.txt"
@@ -169,7 +289,7 @@ if [ -s "$SCHLECHT" ]; then
   echo "FEHLER: Der fremde Baum wird nicht ausgepackt:" >&2
   cat "$SCHLECHT" >&2
   echo "        Erst lesen und den Owner fragen." >&2
-  exit 2
+  ende 2
 fi
 g archive --format=tar -o "$(hp "$ARBEIT/auszug.tar")" "$SHA" \
   || fehler "git archive scheiterte (z. B. ein unter Windows ungültiger Pfad wie 'a:b.py' oder 'nul')"
@@ -197,14 +317,14 @@ done
 if [ -n "$abweichend" ]; then
   echo "FEHLER: Bau-/Abhängigkeitsdateien weichen von der vertrauten Kopie ab:$abweichend" >&2
   echo "        Erst den Diff lesen und den Owner fragen — dieser Lauf baut sie nicht." >&2
-  exit 3
+  ende 3
 fi
 echo "✓ Bau- und Abhängigkeitsdateien gleich der vertrauten Kopie"
 
 # Jede geänderte Datei kann das Ergebnis fälschen (Kopfkommentar „Was grün
 # heißt") — darum alle, nicht nur die Prüf-Konfiguration.
 BASIS="$(g merge-base HEAD "$SHA")" || fehler "kein gemeinsamer Vorfahre mit HEAD"
-GEAENDERT="$(g diff --name-only "$BASIS" "$SHA")"
+GEAENDERT="$(g diff --name-only --no-renames "$BASIS" "$SHA")"   # Umbenennung: alter UND neuer Pfad
 melde_geaendert() {
   echo "!! Grün zählt erst nach dem Lesen des GANZEN Diffs ($BASIS..$SHA) —"
   echo "   fremder Code kann jedes Prüfergebnis fälschen. Geänderte Dateien:"
@@ -232,10 +352,18 @@ probe() {  # $1 = Bezeichnung, Rest = docker-run-Optionen vor dem Abbild; Ziele 
   echo "── Netzprobe: $bez"
   pst=0
   # shellcheck disable=SC2086
-  docker run --rm "$@" -v "$PROBE:/probe.py:ro" "$PY" python3 -I -S /probe.py $ZIELE \
+  PROBE_N=$((PROBE_N + 1))
+  docker run --rm --name "$K-probe-$PROBE_N" --label "pokecollect-fremd-lauf=$LAUF" "$@" -v "$PROBE:/probe.py:ro" "$PY" python3 -I -S /probe.py $ZIELE \
     > "$ARBEIT/probe.txt" 2>&1 || pst=$?
   maskiert "$ARBEIT/probe.txt"
-  [ "$pst" -eq 0 ] || { echo "FEHLER: Netzprobe '$bez' weicht ab — Lauf abgebrochen" >&2; exit 4; }
+  [ "$pst" -eq 0 ] && return 0
+  # Läuft die Probe selbst nicht (Docker weg, docker run 125-127), ist das
+  # Infrastruktur (5); nur eine MESSUNG, die abweicht, ist 4.
+  if ! docker_da || [ "$pst" -ge 125 ]; then
+    maskiert "$ARBEIT/probe.txt" >&2
+    fehler "Netzprobe '$bez' lief nicht (Exit $pst) — Infrastruktur" 5
+  fi
+  echo "FEHLER: Netzprobe '$bez' weicht ab — Lauf abgebrochen" >&2; ende 4
 }
 ZIELE="schnittstellen=mehr-als-lo erreichbar=1.1.1.1:443 aufloesung-erreichbar=github.com
 aufloesung-erreichbar=host.docker.internal erreichbar=$LAN"
@@ -252,8 +380,15 @@ ABBILDER="$ABBILDER $K-probe"
 st=0
 docker build -q --no-cache --network none -t "$K-probe" "$(hp "$ARBEIT/probe-bau")" \
   > "$ARBEIT/probe-bau.txt" 2>&1 || st=$?
-[ "$st" -eq 0 ] || { maskiert "$ARBEIT/probe-bau.txt" >&2
-  echo "FEHLER: Netzprobe im Bau weicht ab — Lauf abgebrochen" >&2; exit 4; }
+if [ "$st" -ne 0 ]; then
+  maskiert "$ARBEIT/probe-bau.txt" >&2
+  # Nur eine Messung, die abweicht (die Probe druckt FALSCH), ist 4; ein Bau, der
+  # an Docker scheitert (Daemon, Abbild nicht ladbar), ist Infrastruktur (5).
+  if docker_da && grep -q '^FALSCH' "$ARBEIT/probe-bau.txt" < /dev/null; then
+    echo "FEHLER: Netzprobe im Bau weicht ab — Lauf abgebrochen" >&2; ende 4
+  fi
+  fehler "Docker-Bau der Netzprobe scheiterte (Exit $st) — Infrastruktur" 5
+fi
 echo "ok   alle Ziele im Bau gesperrt"
 
 # ── 3. Abhängigkeiten aus der VERTRAUTEN Kopie (mit Netz) ───────────────────
@@ -273,7 +408,8 @@ vorbauen() {  # $1 = Unterordner, $2 = Muster der Installationszeile, $3 = Kurzn
   teilung_pruefen "$1" "$2"
   ABBILDER="$ABBILDER $K-deps-$3"
   sed "/$2/q" "$ROOT/$1/Dockerfile" \
-    | docker build -q -t "$K-deps-$3" -f - "$(hp "$ROOT/$1")" >/dev/null
+    | docker build -q -t "$K-deps-$3" -f - "$(hp "$ROOT/$1")" >/dev/null \
+    || fehler "Bau der vertrauten Abhängigkeiten ($3) scheiterte — Infrastruktur, kein Urteil über den fremden Code" 5
 }
 fremd_bauen() {  # $1 Unterordner, $2 Muster, $3 Kurzname, $4 Abbild, Rest: docker-build-Optionen
   sub="$1"; muster="$2"; kurz="$3"; tag="$4"; shift 4
@@ -290,16 +426,17 @@ vorbauen web '^RUN npm ci' web
 
 if [ "$MODUS" = stapel ]; then
   echo "── Stapel-Abbilder aus dem fremden Stand ohne Netz bauen"
+  FREMD_GESTARTET=1   # der Bau führt fremden Code aus (npm run build …)
   STAPEL_OFFEN=1
-  fremd_bauen backend '^RUN pip install' api "$PROJEKT-api" || { echo "✗ API-Bau rot"; exit 1; }
+  fremd_bauen backend '^RUN pip install' api "$PROJEKT-api" || rot_oder_infra "API-Bau rot"
   fremd_bauen web '^RUN npm ci' web "$PROJEKT-web" --build-arg NEXT_PUBLIC_API_URL=http://localhost:8000 \
-    || { echo "✗ Web-Bau rot"; exit 1; }
+    || rot_oder_infra "Web-Bau rot"
   # Projektordner = die VERTRAUTE Kopie: Compose liest dort `.env` (Variablen,
   # COMPOSE_*); eine `.env` aus dem fremden Stand darf den Stapel nicht
   # steuern. Aus dem Auszug braucht der Stapel keine Datei mehr.
-  compose "$PROJEKT" up -d --no-build --wait db api web
+  compose "$PROJEKT" up -d --no-build --wait db api web || rot_oder_infra "Stapel startet nicht"
   STAPEL_DB="$(compose "$PROJEKT" ps -q db)"
-  [ -n "$STAPEL_DB" ] || fehler "db-Container des Stapels nicht gefunden" 1
+  [ -n "$STAPEL_DB" ] || fehler "db-Container des Stapels nicht gefunden" 5
   ZIELE="$GESPERRT erreichbar=127.0.0.1:5432 erreichbar=127.0.0.1:8000 erreichbar=127.0.0.1:3000"
   probe "im Namensraum des Stapels" --network "container:$STAPEL_DB"
   STAPEL_OFFEN=""
@@ -308,36 +445,40 @@ if [ "$MODUS" = stapel ]; then
   echo "  --network container:$STAPEL_DB  (db 127.0.0.1:5432, api :8000, web :3000)"
   echo "  Abbau:"
   echo "  sh scripts/fremd-pruefen.sh abbau $PROJEKT"
-  exit 0
+  ende 0
 fi
 
 # ── 4. Was-ist-neu (Gate 0) ohne Netz ───────────────────────────────────────
 echo "── Gate 0: Was-ist-neu-Notizen stammen aus den Quellen (ohne Netz)"
-docker run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges \
+FREMD_GESTARTET=1   # ab hier läuft fremder Code
+docker run --rm --name "$K-c-gate0" --label "pokecollect-fremd-lauf=$LAUF" --network none --read-only --cap-drop ALL --security-opt no-new-privileges \
   -v "$(hp "$BAUM"):/w:ro" -w /w node:22-alpine node web/scripts/generate-whatsnew.mjs --check \
-  || { echo "✗ Gate 0 rot"; exit 1; }
+  || rot_oder_infra "Gate 0 rot"
 
 # ── 5. Backend-Tests im Netz-Namensraum der DB (kein Docker-Netz) ───────────
 DB="$K-db"
-docker run -d --name "$DB" --network none \
+docker run -d --name "$DB" --label "pokecollect-fremd-lauf=$LAUF" --network none \
   -e POSTGRES_USER=pokecollect -e POSTGRES_PASSWORD=pokecollect \
-  -e POSTGRES_DB=pokecollect_test postgres:16-alpine >/dev/null
+  -e POSTGRES_DB=pokecollect_test postgres:16-alpine >/dev/null \
+  || fehler "Wegwerf-Postgres startet nicht — Infrastruktur" 5
 i=0
 # Über TCP warten: Der Init-Server des Entrypoints lauscht nur am Socket —
 # ein Socket-pg_isready meldete bereit, bevor 127.0.0.1:5432 offen war.
 until docker exec "$DB" pg_isready -h 127.0.0.1 -U pokecollect >/dev/null 2>&1; do
-  i=$((i + 1)); [ "$i" -gt 60 ] && fehler "Postgres kam nicht hoch" 1; sleep 1
+  i=$((i + 1)); [ "$i" -gt 60 ] && fehler "Postgres kam nicht hoch" 5; sleep 1
 done
 ZIELE="$GESPERRT erreichbar=127.0.0.1:5432"
 probe "im Netz-Namensraum der Test-DB" --network "container:$DB"
 
 echo "── Backend: vertrautes Abbild + Prüf-Abhängigkeiten, fremder Code schreibgeschützt"
 ABBILDER="$ABBILDER $K-api $K-test"
-docker build -q -t "$K-api" "$(hp "$ROOT/backend")" >/dev/null
+docker build -q -t "$K-api" "$(hp "$ROOT/backend")" >/dev/null \
+  || fehler "Bau des vertrauten Backend-Abbilds scheiterte — Infrastruktur" 5
 printf 'FROM %s-api\nCOPY requirements-dev.txt requirements.txt /app/\nRUN pip install --no-cache-dir -r /app/requirements-dev.txt\n' "$K" \
-  | docker build -q -t "$K-test" -f - "$(hp "$ROOT/backend")" >/dev/null
+  | docker build -q -t "$K-test" -f - "$(hp "$ROOT/backend")" >/dev/null \
+  || fehler "Bau des vertrauten Test-Abbilds scheiterte — Infrastruktur" 5
 status=0
-docker run --rm --network "container:$DB" --read-only --tmpfs /tmp \
+docker run --rm --name "$K-c-pytest" --label "pokecollect-fremd-lauf=$LAUF" --network "container:$DB" --read-only --tmpfs /tmp \
   --cap-drop ALL --security-opt no-new-privileges --pids-limit 512 \
   -v "$(hp "$BAUM/backend/app"):/app/app:ro" \
   -v "$(hp "$BAUM/backend/tests"):/app/tests:ro" \
@@ -348,16 +489,18 @@ docker run --rm --network "container:$DB" --read-only --tmpfs /tmp \
   -e IMAGES_DIR=/tmp/test-images \
   "$K-test" \
   sh -c "mkdir -p /tmp/test-images && python -m pytest tests -q -p no:cacheprovider" || status=$?
-[ "$status" -eq 0 ] || { echo "✗ Backend-Tests rot (Exit $status)"; exit 1; }
+# Nur grün/rot: Der Exit-Code kommt aus dem Prozess des fremden Codes (os._exit(125)
+# wäre sonst ein „Infrastrukturfehler“).
+[ "$status" -eq 0 ] || rot_oder_infra "Backend-Tests rot (Exit $status)"
 
 # ── 6. Web ohne Netz ────────────────────────────────────────────────────────
 echo "── Web: next build ohne Netz (auf dem vertrauten Abhängigkeits-Abbild)"
 ABBILDER="$ABBILDER $K-web $K-lint"
-fremd_bauen web '^RUN npm ci' web "$K-web" || { echo "✗ Web-Bau rot"; exit 1; }
+fremd_bauen web '^RUN npm ci' web "$K-web" || rot_oder_infra "Web-Bau rot"
 fremd_bauen web '^RUN npm ci' web "$K-lint" --target builder \
-  || { echo "✗ Web-Bau (builder) rot"; exit 1; }
-docker run --rm --network none "$K-lint" npm run lint || { echo "✗ Lint rot"; exit 1; }
-docker run --rm --network none "$K-lint" npm run check:whatsnew || { echo "✗ Was-ist-neu rot"; exit 1; }
+  || rot_oder_infra "Web-Bau (builder) rot"
+docker run --rm --name "$K-c-lint" --label "pokecollect-fremd-lauf=$LAUF" --network none "$K-lint" npm run lint || rot_oder_infra "Lint rot"
+docker run --rm --name "$K-c-wasistneu" --label "pokecollect-fremd-lauf=$LAUF" --network none "$K-lint" npm run check:whatsnew || rot_oder_infra "Was-ist-neu rot"
 
 melde_geaendert
 echo "✓ Fremd-Gates grün (Netz gemessen gesperrt) — zählt erst nach dem Lesen des ganzen Diffs"

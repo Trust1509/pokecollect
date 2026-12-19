@@ -35,8 +35,8 @@ GIT_CONFIG_GLOBAL=/dev/null
 GIT_CONFIG_NOSYSTEM=1
 export GIT_CONFIG_GLOBAL GIT_CONFIG_NOSYSTEM
 
-MINDEST=235
-MINDEST_FAELLE=52
+MINDEST=417
+MINDEST_FAELLE=59
 
 HIER=$(cd "$(dirname "$0")/.." && pwd)
 QUELLE=${1:-$HIER}
@@ -651,6 +651,270 @@ neues_repo "$W/h50"
   git tag -a aussen50 -m aussen innen50 2> /dev/null ) || rot "50: Vorbereitung scheiterte"
 historie_pruefe "50 Historie, innerer Tag doppelt erreichbar" "$W/h50" 1 "Datei \\(Tag-Nachricht\\)"
 [ "$(grep -c "Datei (Tag-Nachricht)" "$W/aus.txt")" -eq 1 ] && ok || rot "50: Tag-Nachricht nicht genau einmal gemeldet ($(grep -c "Datei (Tag-Nachricht)" "$W/aus.txt"))"
+
+# roh_commit <kodierung|-> <nachrichtsdatei>: ein Commit auf HEAD des aktuellen
+# Repos mit `encoding`-Kopf (bei "-" ohne) und den Rohbytes der Datei als
+# Nachricht (git commit würde sie umkodieren oder ablehnen); schreibt die SHA
+# nach stdout. --literally: git lehnt sonst NUL in der Nachricht ab.
+roh_commit() {
+  {
+    printf 'tree %s\nparent %s\n' "$(git rev-parse 'HEAD^{tree}')" "$(git rev-parse HEAD)"
+    printf 'author Probe <probe@example.invalid> 1700000000 +0000\n'
+    printf 'committer Probe <probe@example.invalid> 1700000000 +0000\n'
+    [ "$1" = - ] || printf 'encoding %s\n' "$1"
+    printf '\n'
+    cat "$2"
+  } | git hash-object -t commit -w --literally --stdin
+}
+# repo_mit <verzeichnis> <kodierung|-> <nachrichtsdatei>: frisches Repo mit einem
+# Anfangs-Commit und darüber dem Roh-Commit
+repo_mit() {
+  neues_repo "$1"
+  ( cd "$1" && git commit -q --allow-empty -m leer && X=$(roh_commit "$2" "$3") && git reset -q --hard "$X" ) \
+    || rot "Vorbereitung scheiterte ($1)"
+}
+# commit_roh <nachrichtsdatei>: Commit mit CRLF/verbatim-Nachricht im aktuellen Repo
+commit_roh() { git commit -q --allow-empty --cleanup=verbatim -F "$1"; }
+
+fall
+# 51 Falsch beschriftete Nachricht (#149): ASCII-Bytes mit `encoding UTF-16LE`
+#    im Kopf. GEMESSEN (git 2.55.0.windows.3): `%B` ist bei GERADER Länge leer
+#    (git wandelt Bytepaare in Zeichen, die es nicht ausgeben kann), bei
+#    ungerader gab es die Rohbytes — je nach git-Version kann das kippen. Der
+#    Scan liest roh: GERADE Länge → Fund (die Rohfassung trägt das Geheimnis);
+#    UNGERADE Länge → iconv scheitert („unvollständig“), Exit 2, nie grün.
+for par in gerade ungerade; do
+  printf 'Zugang: deploy_token = "%s"\n' "$S_EIGEN" > "$W/n51.txt"
+  if [ "$par" = gerade ]; then soll=0; else soll=1; fi
+  [ $(( $(wc -c < "$W/n51.txt") % 2 )) -eq "$soll" ] || printf ' ' >> "$W/n51.txt"
+  [ $(( $(wc -c < "$W/n51.txt") % 2 )) -eq "$soll" ] && ok || rot "51 $par: Länge der Nachricht stimmt nicht (Probe prüft nichts)"
+  OHNE51=$(git rev-parse HEAD)
+  X51=$(roh_commit UTF-16LE "$W/n51.txt") || rot "51 $par: Vorbereitung scheiterte"
+  if [ "$par" = gerade ]; then
+    [ -z "$(git log -1 --format=%B --encoding=UTF-8 "$X51")" ] && ok || rot "51 gerade: %B ist nicht leer (Probe prüft nichts)"
+    muster='Datei \(Commit-Nachricht\)'; hrc=1
+  else
+    muster='Commit [0-9a-f]+: Nachricht nicht prüfbar'; hrc=2
+  fi
+  git reset -q --hard "$X51"
+  pruefe_ab "51 UTF-16LE $par, Push" main "$muster" "$S_EIGEN" -- origin main
+  git reset -q --hard "$OHNE51"
+  repo_mit "$W/h51$par" UTF-16LE "$W/n51.txt"
+  historie_pruefe "51 UTF-16LE $par, Historie" "$W/h51$par" "$hrc" "$muster"
+done
+
+fall
+# 52 ISO-8859-1 mit Umlaut (#149, Gegenprobe): wird gelesen, kein Abbruch, kein
+#    Fehlalarm; mit Geheimnis in derselben Nachricht wird der Push abgelehnt.
+printf 'Pr\344fung der Sch\366nheit\n' > "$W/n52a.txt"
+X52=$(roh_commit ISO-8859-1 "$W/n52a.txt") || rot "52: Vorbereitung scheiterte"
+git reset -q --hard "$X52"
+pruefe_an "52a ISO-8859-1 sauber" main "$X52" -- origin main
+grep -q "Werkzeugfehler" "$W/aus.txt" && rot "52a: Werkzeugfehler in der Ausgabe" || ok
+printf 'Pr\344fung: deploy_token = "%s"\n' "$S_EIGEN" > "$W/n52b.txt"
+X52B=$(roh_commit ISO-8859-1 "$W/n52b.txt") || rot "52b: Vorbereitung scheiterte"
+git reset -q --hard "$X52B"
+pruefe_ab "52b ISO-8859-1 mit Geheimnis" main "Datei \\(Commit-Nachricht" "$S_EIGEN" -- origin main
+git reset -q --hard "$X52"
+
+fall
+# 53 Echte Kodierungen (#149, NA1): Nachricht mit Geheimnis wirklich in UTF-16LE,
+#    UTF-16BE, UTF-32LE, IBM037 (EBCDIC) — im Rohtext steht der Wert nirgends
+#    lesbar (NUL dazwischen bzw. EBCDIC), `%B` liefert bei NUL nur bis dorthin.
+#    Der Scan wandelt per iconv nach UTF-8 um und scannt diese Fassung („…,
+#    umgewandelt“): Fund. Voraussetzung der Probe: iconv kann die Kodierung.
+for enc in UTF-16LE UTF-16BE UTF-32LE IBM037; do
+  printf 'Zugang: deploy_token = "%s"\n' "$S_EIGEN" | iconv -f UTF-8 -t "$enc" > "$W/n53.bin" 2> /dev/null \
+    && ok || rot "53 $enc: iconv kann die Kodierung nicht (Probe prüft nichts)"
+  grep -qF -- "$S_EIGEN" "$W/n53.bin" && rot "53 $enc: Wert steht lesbar in den Rohbytes (Probe prüft nichts)" || ok
+  repo_mit "$W/h53$enc" "$enc" "$W/n53.bin"
+  historie_pruefe "53 $enc, Historie" "$W/h53$enc" 1 "Datei \\(Commit-Nachricht, umgewandelt\\)"
+done
+printf 'Zugang: deploy_token = "%s"\n' "$S_EIGEN" | iconv -f UTF-8 -t UTF-16LE > "$W/n53p.bin"
+OHNE53=$(git rev-parse HEAD)
+X53=$(roh_commit UTF-16LE "$W/n53p.bin") || rot "53: Vorbereitung scheiterte (Push)"
+git reset -q --hard "$X53"
+pruefe_ab "53 UTF-16LE, Push" main "Datei \\(Commit-Nachricht, umgewandelt\\)" "$S_EIGEN" -- origin main
+git reset -q --hard "$OHNE53"
+
+fall
+# 54 Nicht prüfbar → Exit 2, nie grün (#149, NA1): unbekannte Kodierung mit
+#    UTF-16-Bytes (X-UNKNOWN), NUL ohne Kodierungs-Kopf, ungültiges UTF-8 ohne
+#    Kopf, ein Tag mit ungültigem UTF-8 in der Nachricht.
+printf 'Zugang: deploy_token = "%s"\n' "$S_EIGEN" | iconv -f UTF-8 -t UTF-16LE > "$W/n54a.bin"
+repo_mit "$W/h54a" X-UNKNOWN "$W/n54a.bin"
+historie_pruefe "54a unbekannte Kodierung, Historie" "$W/h54a" 2 "Commit [0-9a-f]+: Nachricht nicht prüfbar"
+printf 'ab\000cd Zugang: deploy_token = "%s"\n' "$S_EIGEN" > "$W/n54b.bin"
+repo_mit "$W/h54b" - "$W/n54b.bin"
+historie_pruefe "54b NUL ohne Kopf, Historie" "$W/h54b" 2 "Commit [0-9a-f]+: Nachricht nicht prüfbar"
+printf 'Pr\344fung\n' > "$W/n54c.bin"
+repo_mit "$W/h54c" - "$W/n54c.bin"
+historie_pruefe "54c ungültiges UTF-8 ohne Kopf, Historie" "$W/h54c" 2 "Commit [0-9a-f]+: Nachricht nicht prüfbar"
+neues_repo "$W/h54d"
+( cd "$W/h54d" && git commit -q --allow-empty -m leer && printf 'object %s\ntype commit\ntag t54\ntagger P <p@e.invalid> 1700000000 +0000\n\nPr\344fung\n' "$(git rev-parse HEAD)" \
+    | git hash-object -t tag -w --literally --stdin > "$W/t54.sha" && git update-ref refs/tags/t54 "$(cat "$W/t54.sha")" ) \
+  || rot "54d: Vorbereitung scheiterte"
+historie_pruefe "54d Tag mit ungültigem UTF-8, Historie" "$W/h54d" 2 "Tag [0-9a-f]+: Nachricht nicht prüfbar"
+OHNE54=$(git rev-parse HEAD)
+X54=$(roh_commit - "$W/n54b.bin") || rot "54: Vorbereitung scheiterte (Push)"
+git reset -q --hard "$X54"
+pruefe_ab "54 NUL ohne Kopf, Push" main "Commit [0-9a-f]+: Nachricht nicht prüfbar" "$S_EIGEN" -- origin main
+git reset -q --hard "$OHNE54"
+
+fall
+# 55 CRLF-Nachrichten (#149, NA1): gawk unter Git Bash las im Textmodus und
+#    entfernte \r vor \n — die Byte-Zählung des Rohlesens rutschte je CRLF um
+#    eins, `historie` endete mit „Objekt … lässt sich nicht lesen“ oder las
+#    den falschen Commit. Echte CRLF-Nachrichten (git commit --cleanup=verbatim)
+#    als neuester, mittlerer und ältester Commit, das Geheimnis in einem
+#    anderen Commit der Historie → Fund, kein Abbruch.
+printf 'Zugang: deploy_token = "%s"\n' "$S_EIGEN" > "$W/geheim55.txt"
+printf 'eins\r\nzwei\r\ndrei\r\nvier\r\nfuenf\r\n' > "$W/crlf55.txt"
+neues_repo "$W/h55a"   # CRLF neuester, Geheimnis älter
+( cd "$W/h55a" && commit_roh "$W/geheim55.txt" && commit_roh "$W/crlf55.txt" ) || rot "55a: Vorbereitung scheiterte"
+historie_pruefe "55a CRLF neuester Commit, Historie" "$W/h55a" 1 "Datei \\(Commit-Nachricht\\)"
+neues_repo "$W/h55b"   # CRLF mittlerer, Geheimnis älter, neuester sauber
+( cd "$W/h55b" && commit_roh "$W/geheim55.txt" && commit_roh "$W/crlf55.txt" && git commit -q --allow-empty -m neu ) || rot "55b: Vorbereitung scheiterte"
+historie_pruefe "55b CRLF mittlerer Commit, Historie" "$W/h55b" 1 "Datei \\(Commit-Nachricht\\)"
+neues_repo "$W/h55c"   # CRLF ältester, Geheimnis neuer
+( cd "$W/h55c" && commit_roh "$W/crlf55.txt" && commit_roh "$W/geheim55.txt" ) || rot "55c: Vorbereitung scheiterte"
+historie_pruefe "55c CRLF ältester Commit, Historie" "$W/h55c" 1 "Datei \\(Commit-Nachricht\\)"
+# Blindprüfer-Probe: neuerer Commit mit k=5 CRLF, älterer mit gefälschter
+# Kopfzeile `<x> commit <n>` — nichts darf sich verschieben
+printf 'xxxxx\n%s commit 1\nyyyyy\nZugang: deploy_token = "%s"\n' "$(printf '%040d' 7)" "$S_EIGEN" > "$W/fake55.txt"
+neues_repo "$W/h55d"
+( cd "$W/h55d" && commit_roh "$W/fake55.txt" && commit_roh "$W/crlf55.txt" ) || rot "55d: Vorbereitung scheiterte"
+historie_pruefe "55d gefälschte Kopfzeile, Historie" "$W/h55d" 1 "Datei \\(Commit-Nachricht\\)"
+# einzelnes \r ohne \n
+printf 'a\rb\rc\rd\re\r\n' > "$W/cr55.txt"
+neues_repo "$W/h55e"
+( cd "$W/h55e" && commit_roh "$W/geheim55.txt" && commit_roh "$W/cr55.txt" ) || rot "55e: Vorbereitung scheiterte"
+historie_pruefe "55e einzelnes CR, Historie" "$W/h55e" 1 "Datei \\(Commit-Nachricht\\)"
+# Push-Bereich (Hook-Weg) mit CRLF-Commit über dem Geheimnis
+OHNE55=$(git rev-parse HEAD)
+commit_roh "$W/geheim55.txt" && commit_roh "$W/crlf55.txt" || rot "55f: Vorbereitung scheiterte"
+pruefe_ab "55f CRLF im Push-Bereich" main "Datei \\(Commit-Nachricht\\)" "$S_EIGEN" -- origin main
+git reset -q --hard "$OHNE55"
+
+fall
+# 56 scripts/fremd-pruefen.sh schottet git ab (#154, NA1/NA2). Ohne Docker und
+#    ohne fremden PR; die Blöcke des Skripts (zwischen den Marken
+#    GIT-ABSCHOTTUNG, GIT-SAUBER, EXIT-LOGIK) werden isoliert ausgeführt.
+#    a) GIT-ABSCHOTTUNG: alle GIT_*-Variablen weg, NOSYSTEM/GLOBAL gesetzt.
+#    b) GIT-SAUBER: git_sauber (env -i, Positivliste) — Ein fremdes
+#       GIT_CONFIG_GLOBAL, $XDG_CONFIG_HOME/git/config, $HOME/.gitconfig, die
+#       Kleinbuchstaben-Fassungen (Git für Windows liest die Umgebung ohne
+#       Rücksicht auf Groß-/Kleinschreibung: git_dir, git_config_count/key/value,
+#       Git_Dir), GIT_CONFIG_PARAMETERS und die globale Attributdatei
+#       ($XDG_CONFIG_HOME/git/attributes, $HOME/.config/git/attributes mit
+#       export-ignore) dürfen weder einen Filter auf dem Host laufen lassen noch
+#       ein anderes Repo lesen noch eine Datei aus dem Auszug nehmen. Je Weg
+#       zuerst die Voraussetzung „mit nacktem git wirkt es“ (sonst ist die Probe
+#       blind; bei den Kleinbuchstaben nur dort, wo die Umgebung Groß/klein
+#       nicht trennt — Windows), dann „über git_sauber wirkt es nicht“.
+#    c) EXIT-LOGIK: Exit 5 wird zu 1, sobald fremder Code gelaufen ist (S5).
+FP="$QUELLE/scripts/fremd-pruefen.sh"
+sed -n '/^# GIT-ABSCHOTTUNG-ANFANG/,/^# GIT-ABSCHOTTUNG-ENDE/p' "$FP" > "$W/block56.sh" 2> /dev/null
+sed -n '/^# GIT-SAUBER-ANFANG/,/^# GIT-SAUBER-ENDE/p' "$FP" > "$W/sauber56.sh" 2> /dev/null
+sed -n '/^# EXIT-LOGIK-ANFANG/,/^# EXIT-LOGIK-ENDE/p' "$FP" > "$W/exit56.sh" 2> /dev/null
+for b in block56 sauber56 exit56; do [ -s "$W/$b.sh" ] && ok || rot "56: Block $b in $FP nicht gefunden"; done
+mp56() { if command -v cygpath > /dev/null 2>&1; then cygpath -m "$1"; else printf '%s' "$1"; fi; }
+neues_repo "$W/r56"
+( cd "$W/r56" && printf 'hallo\n' > a.txt && git add a.txt && git commit -q -m x ) || rot "56: Vorbereitung scheiterte"
+neues_repo "$W/f56"
+( cd "$W/f56" && printf 'fremd\n' > b.txt && git add b.txt && git commit -q -m FREMD ) || rot "56: Vorbereitung scheiterte (fremdes Repo)"
+W56=$(mp56 "$W")
+printf '*.txt filter=sonde\n' > "$W/attr56"
+printf '#!/bin/sh\necho gelaufen >> "%s/marker56"\ncat\n' "$W56" > "$W/sm56.sh"
+printf '[core]\n\tattributesFile = %s/attr56\n[filter "sonde"]\n\tsmudge = sh %s/sm56.sh\n\tclean = cat\n' "$W56" "$W56" > "$W/cfg56"
+mkdir -p "$W/xdg56/git" "$W/home56" "$W/xdgA56/git" "$W/homeA56/.config/git" "$W/leer56"
+cp "$W/cfg56" "$W/xdg56/git/config" && cp "$W/cfg56" "$W/home56/.gitconfig"
+printf 'a.txt export-ignore\n' > "$W/xdgA56/git/attributes"
+printf 'a.txt export-ignore\n' > "$W/homeA56/.config/git/attributes"
+LEER_GIT="$W/leer56"
+# eff56 <art> <git|sauber> <VAR=wert …>: 0 = die Wirkung trat ein
+#   filter: der Filter lief (Marker); log: git las ein ANDERES Repo; fehlt: a.txt fehlt im Auszug
+eff56() {
+  art=$1 wie=$2; shift 2
+  rm -f "$W/marker56"
+  (
+    cd "$W/r56" || exit 2
+    unset GIT_CONFIG_GLOBAL GIT_CONFIG_NOSYSTEM
+    export "$@"
+    if [ "$wie" = sauber ]; then . "$W/sauber56.sh"; G=git_sauber; else G=git; fi
+    case $art in
+      filter) $G archive HEAD > /dev/null 2>&1; [ -e "$W/marker56" ] ;;
+      log)    [ "$($G -C "$W56/r56" log -1 --format=%s 2> /dev/null)" != x ] ;;
+      fehlt)  ! $G archive --format=tar HEAD 2> /dev/null | tar -t 2> /dev/null | grep -qx 'a.txt' ;;
+    esac
+  )
+}
+# pr56 <name> <Voraussetzung Pflicht 1/0> <art> <VAR=wert …>
+pr56() {
+  nm=$1 pflicht=$2 art=$3; shift 3
+  if eff56 "$art" git "$@"; then ok
+  elif [ "$pflicht" = 1 ]; then rot "56 $nm mit nacktem git: keine Wirkung (Probe prüft nichts)"
+  else ok; fi
+  if eff56 "$art" sauber "$@"; then rot "56 $nm: wirkt trotz git_sauber"; else ok; fi
+}
+pr56 "GIT_CONFIG_GLOBAL" 1 filter "GIT_CONFIG_GLOBAL=$W56/cfg56"
+pr56 "XDG-Konfiguration" 1 filter "XDG_CONFIG_HOME=$(mp56 "$W/xdg56")"
+pr56 "HOME/.gitconfig" 1 filter "HOME=$(mp56 "$W/home56")"
+pr56 "git_config_* klein" 0 filter git_config_count=2 git_config_key_0=core.attributesfile "git_config_value_0=$W56/attr56" git_config_key_1=filter.sonde.smudge "git_config_value_1=sh $W56/sm56.sh"
+pr56 "git_dir klein" 0 log "git_dir=$W56/f56/.git"
+pr56 "Git_Dir gemischt" 0 log "Git_Dir=$W56/f56/.git"
+pr56 "GIT_DIR groß" 1 log "GIT_DIR=$W56/f56/.git"
+pr56 "GIT_CONFIG_PARAMETERS" 1 filter "GIT_CONFIG_PARAMETERS='core.attributesfile'='$W56/attr56' 'filter.sonde.smudge'='sh $W56/sm56.sh'"
+pr56 "XDG-Attributdatei export-ignore" 1 fehlt "XDG_CONFIG_HOME=$(mp56 "$W/xdgA56")"
+pr56 "HOME-Attributdatei export-ignore" 1 fehlt "HOME=$(mp56 "$W/homeA56")"
+# a) alle GIT_*-Variablen weg (nicht nur eine feste Liste)
+( cd "$W/r56" && export GIT_QUATSCH_1=a GIT_QUATSCH_2=b GIT_CONFIG_KEY_0=x && . "$W/block56.sh" && env | grep '^GIT_' | sort > "$W/gitvars56.txt"; true )
+grep -vx -e 'GIT_CONFIG_NOSYSTEM=1' -e 'GIT_CONFIG_GLOBAL=/dev/null' "$W/gitvars56.txt" > "$W/gitrest56.txt"
+[ ! -s "$W/gitrest56.txt" ] && ok || rot "56: GIT_*-Variablen übrig: $(cat "$W/gitrest56.txt" | tr '\n' ' ')"
+grep -qx 'GIT_CONFIG_NOSYSTEM=1' "$W/gitvars56.txt" && grep -qx 'GIT_CONFIG_GLOBAL=/dev/null' "$W/gitvars56.txt" && ok || rot "56: GIT_CONFIG_NOSYSTEM/GLOBAL nicht gesetzt"
+# kein nacktes git im Skript außer in git_sauber (Zeilen, die mit git beginnen oder nach Leerraum/Klammer/$( stehen)
+grep -nE '(^|[;&|(`]|\$\(|\s)git ' "$FP" | grep -vE '^[0-9]+:\s*#' | grep -vE 'git -c core\.attributesFile=/dev/null' | grep -vE '(fehler|echo|printf) .*git ' > "$W/nackt56.txt"
+[ ! -s "$W/nackt56.txt" ] && ok || rot "56: nacktes git im Skript: $(head -3 "$W/nackt56.txt" | tr '\n' ' ')"
+# c) Exit 5 → 1 nach dem Start fremden Codes
+exit_rc() { ( . "$W/exit56.sh"; eval "$1"; fehler x "$2" ) > /dev/null 2>&1; echo $?; }
+[ "$(exit_rc 'true' 5)" = 5 ] && ok || rot "56: Exit 5 vor dem Start fremden Codes ist nicht 5"
+[ "$(exit_rc 'FREMD_GESTARTET=1' 5)" = 1 ] && ok || rot "56: Exit 5 nach dem Start fremden Codes ist nicht 1"
+[ "$(exit_rc 'FREMD_GESTARTET=1' 2)" = 2 ] && ok || rot "56: Exit 2 nach dem Start fremden Codes ist nicht 2"
+[ "$(exit_rc 'FREMD_GESTARTET=1' 4)" = 4 ] && ok || rot "56: Exit 4 nach dem Start fremden Codes ist nicht 4"
+
+fall
+# 57 EINE Entscheidung je Commit (#149, NA2): Der Kodierungs-Kopf wird einmal
+#    gelesen und normalisiert (Leerraum außen weg, Groß/klein und Bindestrich
+#    egal). Zwei Parser entschieden „UTF-8 “ mit Leerraum verschieden — awk
+#    „anders kodiert“, `read` „UTF-8“ — UTF-16LE und IBM037 mit Geheimnis liefen
+#    grün. Erwartung je Fall: Fund oder „nicht prüfbar“, nie grün.
+#    Dazu (S2) die Fassung OHNE NUL: UTF-16LE-Bytes mit Kopf UTF-16BE oder
+#    UTF-16 ohne BOM wandeln fehlerfrei in Kauderwelsch — der Wert steht nur
+#    ohne NUL lesbar da. Und (S3) ein CR im Kopf verschiebt den Rumpf nicht.
+hist57() {  # <name> <Kopfwert> <Zielkodierung der Bytes> <erwarteter Exit>
+  printf 'Zugang: deploy_token = "%s"\n' "$S_EIGEN" | iconv -f UTF-8 -t "$3" > "$W/n57.bin" 2> /dev/null && ok \
+    || rot "57 $1: iconv kann $3 nicht (Probe prüft nichts)"
+  repo_mit "$W/h57$1" "$2" "$W/n57.bin"
+  if [ "$4" = 1 ]; then pat='Datei \(Commit-Nachricht, (umgewandelt|ohne NUL)\)'; else pat='Commit [0-9a-f]+: Nachricht nicht prüfbar'; fi
+  historie_pruefe "57 $1, Historie" "$W/h57$1" "$4" "$pat"
+}
+hist57 a "UTF-8 " UTF-16LE 2
+hist57 b " UTF-16LE" UTF-16LE 1
+hist57 c "IBM037 " IBM037 1
+hist57 d "$(printf 'UTF-16LE\t')" UTF-16LE 1
+hist57 e "UTF 16LE" UTF-16LE 2
+hist57 f "$(printf 'UTF-16LE\r')" UTF-16LE 1
+hist57 g "UTF-16BE" UTF-16LE 1
+hist57 h "UTF-16" UTF-16LE 1
+hist57 i "utf8  " IBM037 2
+hist57 j "UTF-8" UTF-16LE 2
+# Push-Bereich (Hook-Weg): UTF-16LE-Bytes unter „UTF-8 “
+printf 'Zugang: deploy_token = "%s"\n' "$S_EIGEN" | iconv -f UTF-8 -t UTF-16LE > "$W/n57p.bin"
+OHNE57=$(git rev-parse HEAD)
+X57=$(roh_commit "UTF-8 " "$W/n57p.bin") || rot "57: Vorbereitung scheiterte (Push)"
+git reset -q --hard "$X57"
+pruefe_ab "57 UTF-8 mit Leerraum, Push" main "Commit [0-9a-f]+: Nachricht nicht prüfbar" "$S_EIGEN" -- origin main
+git reset -q --hard "$OHNE57"
 
 if [ "$PRUEF" -lt "$MINDEST" ]; then
   echo "ROT: nur $PRUEF Prüfungen ausgeführt, mindestens $MINDEST verlangt"

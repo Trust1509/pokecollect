@@ -141,7 +141,7 @@ jobs:
   # oder einen anderen Namen. Ein Fund unter refs/pull lässt sich nicht
   # löschen — dann Wert widerrufen, Owner melden, und erst danach den Wert mit
   # Grund in die Allowlist. Was dieser Block enthalten darf, prüft
-  # scripts/ci-geheimnisse-pruefen.sh (nur bekannte Schlüssel und Befehle).
+  # scripts/ci-geheimnisse-pruefen.sh (der Wortlaut des Blocks, Zeile für Zeile).
   geheimnisse:
     name: Geheimnisse (gitleaks, ganze Historie)
     runs-on: ubuntu-latest

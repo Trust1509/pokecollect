@@ -16,8 +16,8 @@ trap 'rm -rf "$TMP"' EXIT
 cat > "$TMP/gut" <<'EOF'
 ── Kopfzeile ──
 commit-msg-Selbstprobe gruen: 43 Faelle (mindestens 43) mit echten git-commit-Aufrufen (-m, -F), gespeicherte Nachricht verglichen, gegen /w/.githooks/commit-msg
-Geheimnis-Scan-Selbstprobe grün: 235 Prüfungen in 52 Fällen
-ci-geheimnisse-pruefen Selbstprobe grün: 26 Verstümmelungen erkannt
+Geheimnis-Scan-Selbstprobe grün: 417 Prüfungen in 59 Fällen
+ci-geheimnisse-pruefen Selbstprobe grün: 43 Verstümmelungen erkannt
 ci.yml scannt die ganze Historie auf Geheimnisse
 commit-msg-Hook in Index und HEAD ausführbar (100755)
 pre-push-Hook in Index und HEAD ausführbar (100755)
@@ -67,9 +67,9 @@ done
 # Jede Zahl: eins unter der Untergrenze, null, unsinnig groß bleibt zulässig
 verstuemmelt "commit-msg 42"     1 's/gruen: 43 Faelle/gruen: 42 Faelle/'
 verstuemmelt "commit-msg 0"      1 's/gruen: 43 Faelle/gruen: 0 Faelle/'
-verstuemmelt "Geheimnis-Scan 234" 1 's/grün: 235 Prüfungen/grün: 234 Prüfungen/'
-verstuemmelt "Geheimnis-Scan 51 Fälle" 1 's/in 52 Fällen/in 51 Fällen/'
-verstuemmelt "ci-geheimnisse 25" 1 's/grün: 26 Verstümmelungen/grün: 25 Verstümmelungen/'
+verstuemmelt "Geheimnis-Scan 416" 1 's/grün: 417 Prüfungen/grün: 416 Prüfungen/'
+verstuemmelt "Geheimnis-Scan 58 Fälle" 1 's/in 59 Fällen/in 58 Fällen/'
+verstuemmelt "ci-geheimnisse 42" 1 's/grün: 43 Verstümmelungen/grün: 42 Verstümmelungen/'
 verstuemmelt "Brief 200"         1 's/gruen: 201 Laeufe/gruen: 200 Laeufe/'
 verstuemmelt "Zähl-Probe 108"    1 's/gruen: 109 Faelle/gruen: 108 Faelle/'
 verstuemmelt "Wächter 596 feste" 1 's/= 597 feste/= 596 feste/'
