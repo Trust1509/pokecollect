@@ -97,6 +97,13 @@ def test_die_drei_hosts_sind_spiegelbar(url):
     "https://ASSETS.tcgdex.net/de/x/high.webp",              # Großschreibung
     "https://assets.tcgdex.net/de/x/high.webp?v=1",          # Query
     "https://assets.tcgdex.net/de/x/high.webp#a",            # Fragment
+    "https://assets.tcgdex.net/de/x/high.webp?",             # #131: leere Query
+    "https://assets.tcgdex.net/de/x/high.webp#",             # #131: leeres Fragment
+    "https://assets.tcgdex.net/de/x/high.webp?#",            # #131: beides leer
+    "https://assets.tcgdex.net/de/x/high.webp#?",            # #131: ? im Fragment
+    "https://assets.tcgdex.net/de/x?/high.webp",             # #131: ? mitten im Pfad
+    "https://assets.tcgdex.net/de/x#/high.webp",             # #131: # mitten im Pfad
+    "https://assets.tcgdex.net?/de/x/high.webp",             # #131: ? vor dem Pfad
     "https://assets.tcgdex.net.evil.invalid/x.webp",         # Host als Präfix
     "https://evil-assets.tcgdex.net/x.webp",                 # Host als Endung
     "https://sub.assets.tcgdex.net/x.webp",                  # Unterdomain

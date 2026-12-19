@@ -48,6 +48,12 @@ MARKE_BYTES_ZU_LANG = MARKE * 293                # 3516 Zeichen, 4102 Bytes: req
 MARKE_ZEICHEN_ZU_LANG = MARKE * 342              # 4104 Zeichen: max_length
 MARKE_FALSCH = MARKE + "-falsch"                 # gültig, nur falsch
 
+# Meldungen der API, die zu Recht in einer Antwort stehen: Fenster, die darin
+# vorkommen, sind kein Echo (MARKE_FALSCH endet auf "-falsch", die Antwort
+# "Aktuelles Passwort falsch" trägt das Wort selbst).
+ERLAUBTE_MELDUNGEN = ("Aktuelles Passwort falsch",)
+MIN_ECHO_TEIL = 6                             # #131: kürzestes Teilstück, das _kein_echo noch sucht
+
 
 def _post_json(c, pfad, daten):
     # Körper selbst kodieren: so geht genau dieser Text über die Leitung.
@@ -62,13 +68,23 @@ def _kein_echo(r, abgelehnt, probe=None):
     `probe` ist das gesuchte Stück, sonst die ersten 16 Zeichen des Werts.
     Geprüft wird der Rohtext UND der dekodierte Körper: Ein `\\u`-Escape im
     JSON versteckte Nicht-ASCII-Zeichen sonst vor der Suche im Rohtext.
-    GRENZE: Gesucht wird ein Stück, nicht jedes Bruchstück. Ein Echo kürzer
-    als die Probe (etwa `v[:11]` gegen die zwölf Zeichen der Marke) bliebe grün.
+    Gesucht wird die Probe UND jedes Fenster von MIN_ECHO_TEIL Zeichen aus dem
+    tatsächlich GESENDETEN Wert `abgelehnt` (#131, Nacharbeit 1): Ein gekürztes
+    Echo (etwa `v[:11]` gegen die zwölf Zeichen der Marke) wird rot, ebenso
+    eines über die Wiederholungsnaht der gesendeten Marke (`(MARKE*293)[8:14]`).
+    Fenster werden dedupliziert (eine periodische Probe hat nur wenige). GRENZE: Stücke unter MIN_ECHO_TEIL Zeichen bleiben ungeprüft —
+    kürzere Treffer wären von Zufallstext (Fehlermeldungen) nicht zu trennen.
     """
     probe = abgelehnt[:16] if probe is None else probe
-    assert probe not in r.text, f"abgelehnter Wert steht in der Antwort (Status {r.status_code})"
+    teile = {probe}
+    for quelle in (abgelehnt, probe):
+        n = min(MIN_ECHO_TEIL, len(quelle))
+        teile.update(quelle[i:i + n] for i in range(len(quelle) - n + 1))
+    teile = {t for t in teile if t == probe or not any(t in m for m in ERLAUBTE_MELDUNGEN)}
     dekodiert = json.dumps(r.json(), ensure_ascii=False)
-    assert probe not in dekodiert, f"abgelehnter Wert steht im Antwortkörper (Status {r.status_code})"
+    for teil in sorted(teile):
+        assert teil not in r.text, f"abgelehnter Wert steht in der Antwort (Status {r.status_code})"
+        assert teil not in dekodiert, f"abgelehnter Wert steht im Antwortkörper (Status {r.status_code})"
 
 
 def _feld_abgelehnt(r, feld, abgelehnt):
@@ -417,6 +433,40 @@ def test_passwortwechsel_antwort_enthaelt_das_neue_passwort_nicht(client, test_p
     finally:
         if _gespeicherter_hash() != vorher:
             _hash_zuruecksetzen(vorher)
+
+
+class _Antwort:
+    """Minimale Antwort-Attrappe für die Selbstprobe von `_kein_echo`."""
+
+    status_code = 422
+
+    def __init__(self, text):
+        self.text = text
+
+    def json(self):
+        return {"detail": [{"msg": self.text}]}
+
+
+@pytest.mark.parametrize("laenge", [len(MARKE), len(MARKE) - 1, MIN_ECHO_TEIL])
+def test_kein_echo_erkennt_auch_ein_gekuerztes_echo(laenge):
+    # #131: Vor der Schärfung blieb ein Echo kürzer als die Probe grün.
+    with pytest.raises(AssertionError):
+        _kein_echo(_Antwort("Fehler: " + MARKE[:laenge] + "…"), MARKE, probe=MARKE)
+    with pytest.raises(AssertionError):
+        _kein_echo(_Antwort("Fehler: " + MARKE[-laenge:]), MARKE, probe=MARKE)
+
+
+@pytest.mark.parametrize("von", [8, 9, 11])
+def test_kein_echo_erkennt_ein_echo_ueber_die_wiederholungsnaht(von):
+    # Gesendet wird MARKE * 293; ein Stück über die Naht (Zeichen 12) liegt in
+    # keiner einzelnen Marke. Nach Nacharbeit 1 aus dem GESENDETEN Wert gebildet.
+    gesendet = MARKE * 293
+    with pytest.raises(AssertionError):
+        _kein_echo(_Antwort("Fehler: " + gesendet[von:von + MIN_ECHO_TEIL]), gesendet, probe=MARKE)
+
+
+def test_kein_echo_laesst_eine_saubere_antwort_durch():
+    _kein_echo(_Antwort("String should have at most 4096 characters"), MARKE, probe=MARKE)
 
 
 # --- Der gemeinsame Helfer ------------------------------------------------------

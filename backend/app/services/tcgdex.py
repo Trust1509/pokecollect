@@ -18,7 +18,7 @@ from __future__ import annotations
 import logging
 import unicodedata
 from typing import Any, Optional
-from urllib.parse import urlparse
+from urllib.parse import quote, urlparse
 
 import httpx
 from pydantic import BaseModel, Field, field_validator
@@ -255,6 +255,25 @@ async def _get_json(client: httpx.AsyncClient, path: str, params: Optional[dict]
         return None
 
 
+def _pfad(*teile: Any) -> Optional[str]:
+    """#131: Pfad aus Kennungen — jedes Segment einzeln prozentkodiert, auch
+    "/" (safe=""). TCGdex antwortet auf rohes "+" und "%" mit 404 (gemessen:
+    /sets/SM5+ → 404, /sets/SM5%2B → 200; /cards/exu-%3F → 404,
+    /cards/exu-%253F → 200). Gewöhnliche Kennungen ('swsh3-136', 'sv04.5')
+    bleiben byte-gleich. Kennungen kommen roh aus TCGdex-Antworten, der
+    eigenen DB oder (localId) aus einer Scan-Nummer — nie vorkodiert, also
+    keine Doppelkodierung.
+    None (nichts senden, Aufrufer meldet „nicht gefunden“) für ein Segment,
+    das kein str, leer, "." oder ".." ist: quote() lässt Punkte stehen, und
+    httpx löst Punkt-Segmente auf — "/cards/.." ginge als "/v2/en" hinaus,
+    "/sets/sv01/." als das Set statt einer Karte (Panel #131)."""
+    for t in teile:
+        if not isinstance(t, str) or t in ("", ".", ".."):
+            log.warning("TCGdex-Kennung unbrauchbar, kein Request: %r", t)
+            return None
+    return "".join("/" + quote(t, safe="") for t in teile)
+
+
 def _client(lang: str) -> httpx.AsyncClient:
     return httpx.AsyncClient(
         base_url=f"{API_BASE}/{lang}",
@@ -266,8 +285,11 @@ def _client(lang: str) -> httpx.AsyncClient:
 
 async def get_card(card_id: str, lang: str = "en") -> Optional[TcgdexCard]:
     """Vollständige Kartendaten über die TCGdex-Karten-ID (z.B. 'swsh3-136')."""
+    pfad = _pfad("cards", card_id)
+    if pfad is None:
+        return None
     async with _client(lang) as client:
-        data = await _get_json(client, f"/cards/{card_id}")
+        data = await _get_json(client, pfad)
     if not isinstance(data, dict):
         return None
     return TcgdexCard.model_validate(data)
@@ -275,8 +297,11 @@ async def get_card(card_id: str, lang: str = "en") -> Optional[TcgdexCard]:
 
 async def get_card_by_set(set_id: str, local_id: str, lang: str = "en") -> Optional[TcgdexCard]:
     """Karte über Set-ID + aufgedruckte Nummer (z.B. 'sv04.5', '7')."""
+    pfad = _pfad("sets", set_id, local_id)
+    if pfad is None:
+        return None
     async with _client(lang) as client:
-        data = await _get_json(client, f"/sets/{set_id}/{local_id}")
+        data = await _get_json(client, pfad)
     if not isinstance(data, dict):
         return None
     try:
@@ -320,8 +345,11 @@ async def get_sets(lang: str = "en") -> list[TcgdexSetBrief]:
 
 async def get_set(set_id: str, lang: str = "en") -> Optional[dict]:
     """Rohes Set-Detail-JSON (inkl. cards, serie, symbol, abbreviation)."""
+    pfad = _pfad("sets", set_id)
+    if pfad is None:
+        return None
     async with _client(lang) as client:
-        return await _get_json(client, f"/sets/{set_id}")
+        return await _get_json(client, pfad)
 
 
 async def search_cards(params: dict, lang: str = "en") -> list[dict]:

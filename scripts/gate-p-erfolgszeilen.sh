@@ -79,12 +79,14 @@ erwarte() {
 erwarte "commit-msg-Selbstprobe"        '^commit-msg-Selbstprobe gruen: ([0-9]+) Faelle \(mindestens [0-9]+\) mit echten git-commit-Aufrufen .* gegen (.*/)?\.githooks/commit-msg$' 43
 erwarte "Geheimnis-Scan-Selbstprobe"    '^Geheimnis-Scan-Selbstprobe grün: ([0-9]+) Prüfungen in ([0-9]+) Fällen$' 417 59
 erwarte "ci-geheimnisse --selbstprobe" '^ci-geheimnisse-pruefen Selbstprobe grün: ([0-9]+) Verstümmelungen erkannt$' 43
+erwarte "ci-action-pins --selbstprobe" '^ci-action-pins Selbstprobe grün: ([0-9]+) Verstümmelungen erkannt$' 45
+erwarte "Action-Pins aller Workflows"  '^Action-Pins gruen: ([0-9]+) uses-Zeilen in ([0-9]+) Workflow-Dateien, alle auf Commit gepinnt mit Versionskommentar vX\.Y\.Z$' 14 3
 erwarte "Parität Geheimnis-Scan ci.yml" '^ci\.yml scannt die ganze Historie auf Geheimnisse$'
 erwarte "Modus des commit-msg-Hooks"    '^commit-msg-Hook in Index und HEAD ausführbar \(100755\)$'
 erwarte "Modus des pre-push-Hooks"      '^pre-push-Hook in Index und HEAD ausführbar \(100755\)$'
 erwarte "Parität ci.yml"                '^ci\.yml faehrt Gate P und die Zaehlung$'
 erwarte "Brief-Selbstprobe"             '^Selbstprobe gruen: ([0-9]+) Laeufe\. .*\(Kodierungen: utf8 cp1252 crlf\)\.$' 201
-erwarte "Zähl-Selbstprobe"              '^Zaehl-Selbstprobe gruen: ([0-9]+) Faelle\.$' 109
+erwarte "Zähl-Selbstprobe"              '^Zaehl-Selbstprobe gruen: ([0-9]+) Faelle\.$' 122
 erwarte "Wächter-Selbstprobe"           '^Waechter-Selbstprobe gruen: [0-9]+ Erwartungen = ([0-9]+) feste .*Vollstaendigkeit der Werkzeugliste\.$' 597
 erwarte "ast-gleich --selbstprobe"      '^ast-gleich Selbstprobe gruen: ([0-9]+) Erwartungen .*Nicht geprueft: ob ein Kopftext WAHR ist\.$' 38
 erwarte "Lehren-Verweise --selbstprobe" '^Selbstprobe gruen: ([0-9]+) Erwartungen \(Abschnitts- .*das kann dieses Skript nicht\.$' 242

@@ -8,7 +8,7 @@ set -eu
 
 HIER=$(cd "$(dirname "$0")" && pwd)
 ZAEHLER="$HIER/gate-p-erfolgszeilen.sh"
-MINDEST=109
+MINDEST=122
 FAELLE=0
 TMP=$(mktemp -d "${TMPDIR:-/tmp}/gate-p-probe.XXXXXX")
 trap 'rm -rf "$TMP"' EXIT
@@ -18,12 +18,14 @@ cat > "$TMP/gut" <<'EOF'
 commit-msg-Selbstprobe gruen: 43 Faelle (mindestens 43) mit echten git-commit-Aufrufen (-m, -F), gespeicherte Nachricht verglichen, gegen /w/.githooks/commit-msg
 Geheimnis-Scan-Selbstprobe grün: 417 Prüfungen in 59 Fällen
 ci-geheimnisse-pruefen Selbstprobe grün: 43 Verstümmelungen erkannt
+ci-action-pins Selbstprobe grün: 45 Verstümmelungen erkannt
+Action-Pins gruen: 14 uses-Zeilen in 3 Workflow-Dateien, alle auf Commit gepinnt mit Versionskommentar vX.Y.Z
 ci.yml scannt die ganze Historie auf Geheimnisse
 commit-msg-Hook in Index und HEAD ausführbar (100755)
 pre-push-Hook in Index und HEAD ausführbar (100755)
 ci.yml faehrt Gate P und die Zaehlung
 Selbstprobe gruen: 201 Laeufe. Gegen den Muster-Brief gemeldet (Kodierungen: utf8 cp1252 crlf).
-Zaehl-Selbstprobe gruen: 109 Faelle.
+Zaehl-Selbstprobe gruen: 122 Faelle.
 Waechter-Selbstprobe gruen: 628 Erwartungen = 597 feste + 31. Nicht geprueft: Vollstaendigkeit der Werkzeugliste.
 ast-gleich Selbstprobe gruen: 38 Erwartungen (GLEICH). Nicht geprueft: ob ein Kopftext WAHR ist.
 Selbstprobe gruen: 242 Erwartungen (Abschnitts- und Verweise). Nicht geprueft: das kann dieses Skript nicht.
@@ -55,7 +57,7 @@ verstuemmelt() {
 pruefe "Muster-Protokoll auf den Untergrenzen" 0 "$TMP/gut"
 
 # Jede Erfolgszeile: gestrichen, doppelt, eingerückt, mit Anhang, mit Vorsatz
-ANFAENGE='^commit-msg-Selbstprobe ^Geheimnis-Scan-Selbstprobe ^ci-geheimnisse-pruefen ^ci\.yml.scannt ^commit-msg-Hook ^pre-push-Hook ^ci\.yml.faehrt ^Selbstprobe.gruen:.[0-9]+.Laeufe ^Zaehl-Selbstprobe ^Waechter-Selbstprobe ^ast-gleich ^Selbstprobe.gruen:.[0-9]+.Erwartungen ^Verweise ^✓'
+ANFAENGE='^commit-msg-Selbstprobe ^Geheimnis-Scan-Selbstprobe ^ci-geheimnisse-pruefen ^ci-action-pins ^Action-Pins ^ci\.yml.scannt ^commit-msg-Hook ^pre-push-Hook ^ci\.yml.faehrt ^Selbstprobe.gruen:.[0-9]+.Laeufe ^Zaehl-Selbstprobe ^Waechter-Selbstprobe ^ast-gleich ^Selbstprobe.gruen:.[0-9]+.Erwartungen ^Verweise ^✓'
 for a in $ANFAENGE; do
     verstuemmelt "gestrichen: $a" 1 "/$a/d"
     verstuemmelt "doppelt: $a" 1 "/$a/p"
@@ -70,8 +72,11 @@ verstuemmelt "commit-msg 0"      1 's/gruen: 43 Faelle/gruen: 0 Faelle/'
 verstuemmelt "Geheimnis-Scan 416" 1 's/grün: 417 Prüfungen/grün: 416 Prüfungen/'
 verstuemmelt "Geheimnis-Scan 58 Fälle" 1 's/in 59 Fällen/in 58 Fällen/'
 verstuemmelt "ci-geheimnisse 42" 1 's/grün: 43 Verstümmelungen/grün: 42 Verstümmelungen/'
+verstuemmelt "ci-action-pins 44" 1 's/grün: 45 Verstümmelungen/grün: 44 Verstümmelungen/'
+verstuemmelt "Action-Pins 13 Zeilen" 1 's/gruen: 14 uses-Zeilen/gruen: 13 uses-Zeilen/'
+verstuemmelt "Action-Pins 2 Dateien" 1 's/in 3 Workflow-Dateien/in 2 Workflow-Dateien/'
 verstuemmelt "Brief 200"         1 's/gruen: 201 Laeufe/gruen: 200 Laeufe/'
-verstuemmelt "Zähl-Probe 108"    1 's/gruen: 109 Faelle/gruen: 108 Faelle/'
+verstuemmelt "Zähl-Probe 121"    1 's/gruen: 122 Faelle/gruen: 121 Faelle/'
 verstuemmelt "Wächter 596 feste" 1 's/= 597 feste/= 596 feste/'
 verstuemmelt "ast-gleich 37"     1 's/gruen: 38 Erw/gruen: 37 Erw/'
 verstuemmelt "Lehren-Probe 241"  1 's/gruen: 242 Erw/gruen: 241 Erw/'

@@ -107,7 +107,7 @@ whatsnew_paritaet_gate() {
 # kein git (gemessen 24.10.2026: `command -v git` → 127). Unter Git Bash rund
 # eine halbe bis eine Minute, je nach Last.
 prozess_gate() {
-  echo "── Gate P: Prozess-Werkzeuge (commit-msg-Hook, Geheimnis-Scan, Brief-Prüfskript, Zähl-Selbstprobe, Wächter-Selbstprobe, ast-gleich, Lehren-Verweise) ──"
+  echo "── Gate P: Prozess-Werkzeuge (commit-msg-Hook, Geheimnis-Scan, Action-Pins, Brief-Prüfskript, Zähl-Selbstprobe, Wächter-Selbstprobe, ast-gleich, Lehren-Verweise) ──"
   sh "$ROOT/scripts/commit-msg-selbsttest.sh"
   # #115: Hook vor dem Push, Scan-Skript und .gitleaks.toml mit echten
   # git-push-Aufrufen und dem echten gitleaks-Abbild. Auf dem HOST wie die
@@ -118,6 +118,11 @@ prozess_gate() {
   # geprüft wird und die Grenzen stehen im Kopf des Prüfskripts.
   sh "$ROOT/scripts/ci-geheimnisse-pruefen.sh" --selbstprobe "$ROOT/.github/workflows/ci.yml"
   sh "$ROOT/scripts/ci-geheimnisse-pruefen.sh" "$ROOT/.github/workflows/ci.yml"
+  # #131: Jede `uses:`-Zeile in JEDEM Workflow auf einen 40-stelligen Commit
+  # gepinnt, mit Kommentar `# vX.Y.Z`. Die Prüfung oben deckt nur
+  # actions/checkout in ci.yml ab.
+  sh "$ROOT/scripts/ci-action-pins-pruefen.sh" --selbstprobe "$ROOT/.github/workflows"
+  sh "$ROOT/scripts/ci-action-pins-pruefen.sh" "$ROOT/.github/workflows"
   # #116: Ausführbit des Hooks im Git-Index. Unter Windows bemerkt die
   # Selbstprobe einen Rückfall auf 100644 nicht (git führt den Hook dort
   # trotzdem aus); auf Linux und Mac ignoriert git ihn dann still. Nur in einer

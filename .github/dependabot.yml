@@ -1,36 +1,51 @@
 # Dependabot (CI-Härtung, Best-Practice-Abgleich 2026-08, Owner-Freigabe E1).
-# Die EINZIGE tolerierte Bot-PR-Quelle im sonst PR-losen Trunk-Workflow —
-# Merge nur nach grünen Gates auf dem PR.
+# Die EINZIGE tolerierte Bot-PR-Quelle im sonst PR-losen Trunk-Workflow.
 #
-# WICHTIG, Merge-Ritual:
-# * npm-PRs: package-lock.json wird NUR im Node-Container erzeugen/geprüft
-#   (CLAUDE.md, „Build, Gates, Teststand": lokal läuft npm 11, Abbild und CI
-#   npm 10 — ein lokal erzeugter Lock ist dort inkompatibel; die frühere
-#   Aussage „kein Node/npm lokal" war falsch). Nach dem Merge zur Sicherheit einmal
-#   `docker run --rm -v "$PWD/web":/w -w /w node:22-alpine npm install
-#   --package-lock-only` laufen lassen, bevor der nächste Release-Build läuft.
-#   Deshalb npm nur MONATLICH und gruppiert — wenig PRs, ein Ritual-Lauf.
-# * pip-PRs (#146): backend/requirements.in und requirements-dev.in sind die
-#   Eingaben, requirements.txt und requirements-dev.txt die daraus mit
-#   `pip-compile --generate-hashes` erzeugten Sperrdateien (alle transitiven
-#   Pakete, Prüfsummen; Kommando am Kopf von requirements.in). Belegt:
-#   pip-compile steht in der Ökosystem-Tabelle der Dependabot-Doku (docs.github.com
-#   → Supported ecosystems → „pip and pip-compile“). ANNAHME, nicht gelesen:
-#   dass Dependabot die Prüfsummen dabei mit neu erzeugt — den ersten PR darauf
-#   prüfen. Ändert ein PR nur eine
-#   `.in`-Datei und nicht die `.txt`, ist er unvollständig — die Sperrdatei
-#   im Container neu erzeugen, dann mergen. `scripts/gates.sh` installiert mit
-#   --require-hashes und prüft so den echten Pfad gegen Postgres.
+# VERFAHREN (#131, so bei #121/#159/#161 am 19.12.2026): Ein Dependabot-PR wird
+# nie gemergt und nie ausgecheckt. `ci.yml` hat bewusst keinen
+# `pull_request`-Trigger (CI-DAUERREGEL in CLAUDE.md), also gibt es auf dem PR
+# keine Gates. Stattdessen wird sein Inhalt als EIGENER Commit übernommen:
+# * Den fremden Stand nur holen und über `scripts/fremd-pruefen.sh` prüfen
+#   (CLAUDE.md, „Fremder Code läuft nur abgeschottet“). Je Ökosystem:
+#   - pip `/backend` und npm `/web`: Das Skript endet IMMER mit Exit 3, denn
+#     sie ändern Bau-/Abhängigkeitsdateien aus der Liste VERTRAUT in
+#     `fremd-pruefen.sh` (backend/requirements*.txt und .in, web/package*.json).
+#     Exit 3 ist hier erwartet, kein Fehler: den GANZEN Diff lesen, die
+#     Übernahme mit dem Owner klären, die Sperrdateien neu erzeugen (nächster
+#     Punkt) und die eigenen Gates fahren.
+#   - pip `/.github/werkzeuge` (pip-audit, schemathesis) und github-actions:
+#     Diese Dateien stehen nicht in VERTRAUT, das Skript läuft durch.
+# * Sperrdateien im Container NEU erzeugen, nicht aus dem PR übernehmen:
+#   - npm in `node:22-alpine` (CLAUDE.md, „Build, Gates, Teststand“ — lokal
+#     läuft npm 11, Abbild und CI npm 10; ein lokal erzeugter Lock ist dort
+#     inkompatibel).
+#   - pip `/backend`: Kommando am Kopf von `backend/requirements.in`
+#     (#146: requirements*.txt sind aus requirements*.in mit
+#     `pip-compile --generate-hashes` erzeugte Sperrdateien; `scripts/gates.sh`
+#     installiert mit --require-hashes und prüft so den echten Pfad gegen
+#     Postgres).
+#   - pip `/.github/werkzeuge`: eigenes Kommando am Kopf von
+#     `.github/werkzeuge/pip-audit.in` bzw. `schemathesis.in`.
+#   Ändert ein PR nur eine `.in`- und nicht die `.txt`-Datei, ist er
+#   unvollständig.
+# * Lokale Gates auf dem finalen Baum, Panel wie für Fremdcode, danach genau
+#   ein CI-Lauf auf main (CI-DAUERREGEL).
+# npm läuft deshalb nur MONATLICH und gruppiert — wenig PRs, ein Ritual-Lauf.
+# github-actions: Die `uses:`-Zeilen sind SHA-gepinnt mit Kommentar
+# `# vX.Y.Z`; Dependabot schreibt Pin und Kommentar gemeinsam fort, solange der
+# Kommentar diese Form hat. `scripts/ci-action-pins-pruefen.sh` (Gate P) hält
+# sie ein.
 # ══ DAUERREGEL (Owner, 02.09.2026 — ersetzt die Notbremse vom 14.08.) ═══════
 # Versions-Updates laufen wieder, aber gedrosselt: `interval` bleibt MONTHLY,
 # `open-pull-requests-limit: 1` je Ökosystem. Hintergrund: Dependabot rebaset
-# jeden offenen PR bei jeder Bewegung von main und löst je Rebase einen
-# CI-Lauf aus — weekly/limit 5 war eine der beiden Ursachen des
+# jeden offenen PR bei jeder Bewegung von main und löste je Rebase einen
+# CI-Lauf aus (Stand 14.08., als `ci.yml` noch einen `pull_request`-Trigger
+# trug) — weekly/limit 5 war eine der beiden Ursachen des
 # Kontingent-Platzers (2701/3000 Min am 14.08.). Tagesbudget und übliche
 # Laufdauer stehen im Schwellen-Inventar von CLAUDE.md.
 # SICHERHEITS-Updates laufen davon unberührt weiter.
 # Die am 14.08. geschlossenen Versions-PRs (#49-#51, #57-#62) kommen mit
-# Limit 1 EINZELN nacheinander wieder — Merge nur nach grünen Gates am PR.
+# Limit 1 EINZELN nacheinander wieder — übernommen nach dem VERFAHREN oben.
 # NICHT auf weekly/limit 5 zurückdrehen — die frühere Rücksetz-Notiz hier war
 # in die falsche Richtung geschrieben.
 # ═══════════════════════════════════════════════════════════════════════════
@@ -48,7 +63,8 @@ updates:
     # ohne Angabe 3 Tage). Gelesen am 18.12.2026.
     cooldown:
       default-days: 7
-    # SHA-gepinnte Actions: Dependabot aktualisiert Pin UND Versions-Kommentar.
+    # SHA-gepinnte Actions mit `# vX.Y.Z`: Dependabot aktualisiert Pin UND Versions-Kommentar
+    # (Wächter: scripts/ci-action-pins-pruefen.sh).
     open-pull-requests-limit: 1
   - package-ecosystem: "pip"
     directory: "/backend"

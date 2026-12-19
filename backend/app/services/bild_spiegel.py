@@ -99,6 +99,11 @@ def ist_spiegelbar(url: Optional[str]) -> bool:
     # bpo-43882) — geprüft würde dann eine andere URL als die abgerufene.
     if any(ord(z) <= 0x20 or ord(z) == 0x7F for z in url):
         return False
+    # #131: urlsplit liefert für "…/x.png?" und "…/x.png#" leere query/fragment —
+    # die Prüfung unten nähme die URL an, und httpx schickt das "?" mit. Darum
+    # am Rohtext: jedes "?" und jedes "#", auch ein leeres.
+    if "?" in url or "#" in url:
+        return False
     try:
         teile = urlsplit(url)
         port = teile.port
