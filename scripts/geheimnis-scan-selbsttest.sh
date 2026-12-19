@@ -839,7 +839,9 @@ eff56() {
   rm -f "$W/marker56"
   (
     cd "$W/r56" || exit 2
-    unset GIT_CONFIG_GLOBAL GIT_CONFIG_NOSYSTEM
+    # XDG_CONFIG_HOME weg: Auf den GitHub-Runnern ist sie gesetzt, dann liest
+    # git die Attributdatei dort und nicht unter $HOME/.config (#158 Gate P rot).
+    unset GIT_CONFIG_GLOBAL GIT_CONFIG_NOSYSTEM XDG_CONFIG_HOME
     export "$@"
     if [ "$wie" = sauber ]; then . "$W/sauber56.sh"; G=git_sauber; else G=git; fi
     case $art in
