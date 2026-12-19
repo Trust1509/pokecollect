@@ -66,3 +66,29 @@ def passwort_hashen(klartext: str) -> str:
     if grund is not None:
         raise UngueltigesPasswort(grund)
     return _kontext.hash(klartext)
+
+
+# Schlüssel der Zeile in `app_settings`, die den per In-App-Wechsel gesetzten
+# Hash hält. Backup, Restore, Login und Passwortwechsel benennen sie hierüber.
+PASSWORT_HASH_SCHLUESSEL = "app_password_hash"
+
+
+def aktueller_passwort_hash(db) -> str:
+    """
+    Der gültige Hash — EINE Ableitung für Login, Passwortwechsel und Start-Guard
+    (#150; vorher leitete jede Stelle ihn selbst ab, und ein leerer Eintrag galt
+    beim Login als „nicht vorhanden“, beim Wechsel als Hash): ein gespeicherter
+    Hash aus der Datenbank, sofern er mehr als Leerraum enthält, sonst die
+    Umgebung (APP_PASSWORD_HASH). Leer oder nur Leerraum = kein gültiger Eintrag.
+    Liefert "" nur, wenn auch die Umgebung nichts hat; `passwort_passt` lehnt
+    dann jedes Passwort ab. Wirft, wenn die Abfrage scheitert (kein stiller
+    Rückfall auf die Umgebung, #147).
+    """
+    import os
+
+    from app.models.setting import AppSetting
+
+    zeile = db.get(AppSetting, PASSWORT_HASH_SCHLUESSEL)
+    if zeile is not None and zeile.value and zeile.value.strip():
+        return zeile.value.strip()
+    return os.getenv("APP_PASSWORD_HASH", "").strip()

@@ -42,6 +42,7 @@ from app.database import Base, engine, hintergrundlaeufe_aktiv, verbindungen_aus
 from app.models.card import PokemonCard
 from app.services import bild_spiegel
 from app.services.card_images import MEDIA_PATH_COLUMNS, safe_media_path
+from app.services.passwort import PASSWORT_HASH_SCHLUESSEL
 
 logger = logging.getLogger(__name__)
 
@@ -160,11 +161,18 @@ def _dump_all_tables() -> dict[str, list[dict]]:
     ALLE Tabellen generisch dumpen (Base.metadata.sorted_tables = FK-Ordnung).
     Erfasst damit auch n:m-Tabellen ohne Model-Klasse (collection_cards) und
     künftige Tabellen automatisch.
+
+    #150: Der Passwort-Hash (`app_settings`, Schlüssel `app_password_hash`) kommt
+    NICHT ins Backup — eine Datei, die der Owner herumträgt, soll keinen Hash
+    enthalten, und ein Restore behält ohnehin das aktuell gültige Passwort.
     """
     dump: dict[str, list[dict]] = {}
     with engine.connect() as conn:
         for table in Base.metadata.sorted_tables:
-            result = conn.execute(table.select())
+            abfrage = table.select()
+            if table.name == "app_settings":
+                abfrage = abfrage.where(table.c.key != PASSWORT_HASH_SCHLUESSEL)
+            result = conn.execute(abfrage)
             dump[table.name] = [
                 {k: _jsonify(v) for k, v in row.items()}
                 for row in result.mappings()
@@ -245,6 +253,12 @@ def _restore_tables(payload: dict, vor_commit=None) -> dict[str, int]:
     Backup befüllen (FK-Ordnung via sorted_tables). Eine Transaktion —
     schlägt etwas fehl, bleibt die alte DB unangetastet.
 
+    #150: Die Zeile `app_password_hash` in `app_settings` fasst der Restore NICHT
+    an — sie wird weder gelöscht noch aus dem Backup eingespielt. Das aktuell
+    gültige Passwort bleibt (ein Alt-Backup mit Hash würde sonst ein älteres
+    Passwort wieder gültig machen, ein Backup ohne Hash ließe die Umgebung
+    gelten). Alle übrigen Einstellungen kommen aus dem Backup.
+
     `vor_commit` (#129) läuft als Letztes INNERHALB der Transaktion: Wirft es,
     rollt die Datenbank zurück. Der Restore tauscht dort die Bilder.
     """
@@ -263,9 +277,15 @@ def _restore_tables(payload: dict, vor_commit=None) -> dict[str, int]:
         # INSERTs begrenzt es bewusst NICHT (kein statement_timeout).
         conn.execute(text(f"SET LOCAL lock_timeout = '{_RESTORE_SPERR_ZEITLIMIT}'"))
         for table in reversed(tables):
-            conn.execute(table.delete())
+            loeschen = table.delete()
+            if table.name == "app_settings":
+                loeschen = loeschen.where(table.c.key != PASSWORT_HASH_SCHLUESSEL)
+            conn.execute(loeschen)
         for table in tables:
             rows = backup_tables.get(table.name, [])
+            if table.name == "app_settings":
+                # Ein Hash aus einem (älteren) Backup wird verworfen.
+                rows = [r for r in rows if r.get("key") != PASSWORT_HASH_SCHLUESSEL]
             # Auf die Spalten der Tabelle normalisieren: fremde Keys fallen
             # weg, fehlende werden NULL (executemany braucht homogene Dicts).
             col_names = [c.name for c in table.columns]

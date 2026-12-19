@@ -9,7 +9,7 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from app.config import settings
 from app.schemas.auth import LoginRequest, TokenResponse
-from app.services.passwort import passwort_passt
+from app.services.passwort import aktueller_passwort_hash, passwort_passt
 
 router = APIRouter(prefix="/auth", tags=["auth"])
 logger = logging.getLogger(__name__)
@@ -32,15 +32,12 @@ def _get_password_hash() -> str:
     blieb ihre Verbindung ausgeliehen, wenn `db.get` warf).
     """
     from app.database import SessionLocal
-    from app.models.setting import AppSetting
     db = SessionLocal()
     try:
-        row = db.get(AppSetting, "app_password_hash")
+        # #150: dieselbe Ableitung wie der Passwortwechsel (leer = kein Eintrag).
+        return aktueller_passwort_hash(db)
     finally:
         db.close()
-    if row and row.value:
-        return row.value
-    return os.getenv("APP_PASSWORD_HASH", "")
 
 
 @router.post("/login", response_model=TokenResponse)

@@ -1269,26 +1269,36 @@ def test_deadlock_beim_commit_nach_dem_tausch_gibt_503_und_bilder_zurueck(client
 import app.api.v1.data as _data_modul  # noqa: E402
 
 _ECHTER_ZAEHLER = _data_modul.hintergrundlaeufe_aktiv
+_ECHTE_VERBINDUNGEN = _data_modul.verbindungen_ausgeliehen
 
 
-def test_409_log_nennt_den_stand_der_entscheidung(client, stand, monkeypatch, caplog):
+@pytest.mark.parametrize(
+    "laeufe, verbindungen",
+    [(2, 0), (0, 3), (2, 3)],
+    ids=["nur-laeufe", "nur-verbindungen", "beide"],
+)
+def test_409_log_nennt_den_stand_der_entscheidung(client, stand, monkeypatch, caplog, laeufe, verbindungen):
     # #147: Das Log der 409-Ablehnung hatte keinen Test und las die Zähler ein
     # zweites Mal. Jetzt zeigt es genau die Werte, nach denen entschieden wurde.
-    # Der Zähler liefert beim ERSTEN Lesen 2, danach 0 — ein zweites Lesen fürs
-    # Log fiele also auf (Blindprüfer #147: mit festem Wert blieb es grün).
+    # JEDER Zähler liefert beim ERSTEN Lesen seinen Wert, danach 0 — ein zweites
+    # Lesen fürs Log fiele also auf (Blindprüfer #147: mit festem Wert blieb es
+    # grün). #150: auch für `verbindungen_ausgeliehen` — dort ist der echte Wert
+    # vor und nach 0, ein zweites Lesen fiele sonst nicht auf.
     import app.api.v1.data as data
 
-    lesungen = iter([2])
-    monkeypatch.setattr(data, "hintergrundlaeufe_aktiv", lambda: next(lesungen, 0))
+    lesungen_laeufe, lesungen_verbindungen = iter([laeufe]), iter([verbindungen])
+    monkeypatch.setattr(data, "hintergrundlaeufe_aktiv", lambda: next(lesungen_laeufe, 0))
+    monkeypatch.setattr(data, "verbindungen_ausgeliehen", lambda: next(lesungen_verbindungen, 0))
     try:
         with caplog.at_level("WARNING"):
             r = _restore(client, stand["zip_a"])
     finally:
         monkeypatch.setattr(data, "hintergrundlaeufe_aktiv", _ECHTER_ZAEHLER)
+        monkeypatch.setattr(data, "verbindungen_ausgeliehen", _ECHTE_VERBINDUNGEN)
     assert r.status_code == 409, r.text
     zeilen = [z.getMessage() for z in caplog.records if "Restore abgelehnt (409)" in z.getMessage()]
     assert len(zeilen) == 1, caplog.text
-    assert "Hintergrundläufe=2" in zeilen[0] and "ausgeliehene Verbindungen=0" in zeilen[0], zeilen[0]
+    assert f"Hintergrundläufe={laeufe}" in zeilen[0] and f"ausgeliehene Verbindungen={verbindungen}" in zeilen[0], zeilen[0]
     _stand_b_unveraendert(client, stand["karte_b"])
 
 

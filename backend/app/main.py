@@ -360,11 +360,10 @@ def _ensure_password_configured():
     """
     if os.getenv("APP_PASSWORD_HASH", "").strip():
         return
-    from app.models.setting import AppSetting
+    from app.services.passwort import aktueller_passwort_hash
     db = SessionLocal()
     try:
-        row = db.get(AppSetting, "app_password_hash")
-        if row and row.value:
+        if aktueller_passwort_hash(db):  # #150: dieselbe Ableitung wie Login und Wechsel
             return
     finally:
         db.close()
