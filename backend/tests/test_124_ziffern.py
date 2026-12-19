@@ -180,8 +180,8 @@ def test_content_length_mit_fremden_ziffern_wird_ignoriert(antwort, laenge):
     # EINHEITSTEST der Kopfprüfung in bild_holen — NICHT der Weg eines echten
     # Servers: Dort lehnt h11 (httpx/httpcore) einen solchen Kopf schon vorher
     # mit RemoteProtocolError ab (vom Blindprüfer mit einem echten TCP-Server
-    # gemessen, h11 0.16.0). h11 ist in requirements.txt nicht gepinnt; diese
-    # Prüfung hält auch ohne h11s Schutz (#134 Punkt 3).
+    # gemessen, h11 0.16.0). h11 ist seit #146 in der Sperrdatei fest (h11==0.16.0,
+    # requirements.txt); diese Prüfung hält auch ohne h11s Schutz (#134 Punkt 3).
     # Vorher: isdigit() wahr, int() warf ValueError statt AbrufFehler. Jetzt:
     # unlesbarer Kopf → ignoriert, die Daten kommen; die Größe begrenzt der Strom.
     # Kopf als Bytes (UTF-8) — httpx nimmt einen str-Kopf nur in ASCII an.

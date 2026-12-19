@@ -1,0 +1,7 @@
+# EINGABE für den Wochen-Scan (security-scan.yml, Job pip-audit) — #146 NA1.
+# Die Sperrdatei pip-audit.txt (alle Pakete, Prüfsummen) wird daraus ERZEUGT;
+# installiert wird mit --require-hashes. Neu erzeugen (Python 3.12 wie der Job):
+#
+#   docker run --rm -v "$PWD":/w -w /w python:3.12-slim sh -c \
+#     'pip install -q pip-tools==7.7.0 && pip-compile --generate-hashes --allow-unsafe --strip-extras -q -o pip-audit.txt pip-audit.in'
+pip-audit

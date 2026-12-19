@@ -306,6 +306,7 @@ echo "✓ Auszug $SHA geprüft (keine Links, keine Filter) und ausgepackt"
 
 # ── 1. Bau- und Abhängigkeitsdateien gleich der vertrauten Kopie ─────────────
 VERTRAUT="backend/Dockerfile backend/requirements.txt backend/requirements-dev.txt
+backend/requirements.in backend/requirements-dev.in
 backend/.dockerignore web/Dockerfile web/package.json web/package-lock.json
 web/.dockerignore web/.npmrc .npmrc docker-compose.smoke.yml docker-compose.fremd.yml"
 abweichend=""
@@ -474,7 +475,7 @@ echo "── Backend: vertrautes Abbild + Prüf-Abhängigkeiten, fremder Code sc
 ABBILDER="$ABBILDER $K-api $K-test"
 docker build -q -t "$K-api" "$(hp "$ROOT/backend")" >/dev/null \
   || fehler "Bau des vertrauten Backend-Abbilds scheiterte — Infrastruktur" 5
-printf 'FROM %s-api\nCOPY requirements-dev.txt requirements.txt /app/\nRUN pip install --no-cache-dir -r /app/requirements-dev.txt\n' "$K" \
+printf 'FROM %s-api\nCOPY requirements-dev.txt requirements.txt /app/\nRUN pip install --no-cache-dir --require-hashes -r /app/requirements-dev.txt\n' "$K" \
   | docker build -q -t "$K-test" -f - "$(hp "$ROOT/backend")" >/dev/null \
   || fehler "Bau des vertrauten Test-Abbilds scheiterte — Infrastruktur" 5
 status=0

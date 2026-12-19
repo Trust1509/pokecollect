@@ -201,7 +201,9 @@ muss, ist deshalb Standard, nicht Option. Konkret:
 - **Backend-Tests:** `pytest` unter `backend/tests/`, gegen echtes Postgres
   (`conftest.py` schließt SQLite aus). Prüf-Abhängigkeiten stehen in
   `backend/requirements-dev.txt` — **Gate und CI installieren aus derselben
-  Datei**, nie hartkodiert im Aufruf.
+  Datei**, nie hartkodiert im Aufruf, mit `--require-hashes` (#146: die
+  Dateien sind aus `requirements*.in` erzeugte Sperrdateien; Neuerzeugen:
+  Kopf von `backend/requirements.in`).
 - **Lokaler Teststand:** Compose-Projekt `pokecollect-test`
   (`docker-compose.test.yml`), Web http://localhost:3021, API http://localhost:3020.
   `scripts/teststand.sh up` — für Browser-Verifikation vor jedem Release.

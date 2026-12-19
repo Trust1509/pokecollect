@@ -9,7 +9,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 
 COPY requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt
+# #146: --require-hashes — jede Zeile der Sperrdatei hat eine Prüfsumme, ein
+# fehlendes oder verändertes Paket bricht den Bau ab (statt still nachzuladen).
+RUN pip install --no-cache-dir --require-hashes -r requirements.txt
 
 COPY app/ ./app/
 

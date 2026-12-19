@@ -1008,6 +1008,20 @@ deshalb nur so:
 
     MSYS_NO_PATHCONV=1 docker run --rm -v "<web>":/w -w //w node:22-alpine npm install --package-lock-only
 
+**Python-Sperrdatei (#146).** `backend/requirements.txt` und
+`backend/requirements-dev.txt` sind ERZEUGT (alle transitiven Pakete mit
+Prüfsummen), nie von Hand zu bearbeiten. Eingaben sind
+`backend/requirements.in` und `backend/requirements-dev.in`. Neu erzeugen nur
+im Container (Python 3.12 wie das Abbild), im Ordner `backend/`:
+
+    MSYS_NO_PATHCONV=1 docker run --rm -v "<backend>":/w -w //w python:3.12-slim sh -c 'pip install -q pip-tools==7.7.0 && pip-compile --generate-hashes --allow-unsafe --strip-extras -q -o requirements.txt requirements.in && pip-compile --generate-hashes --allow-unsafe --strip-extras -q -o requirements-dev.txt requirements-dev.in'
+
+`pip-tools` ist auf 7.7.0 festgelegt (die gemessene Fassung), das Basisabbild
+bleibt beim Tag `python:3.12-slim`. Bei unveränderter `.in` und vorhandener Sperrdatei (pip-compile behält
+die Pins; gemessen: 0 Zeilen Unterschied) muss das Ergebnis byte-gleich sein; ein Unterschied im Diff wird sichtbar und vor dem Mergen
+erklärt. Danach Zeilenenden prüfen (LF). Der Container läuft als root; die Kommentare
+und der Grund jedes Pins stehen in `requirements.in`.
+
 ### Hausbelege
 
 Die Vorlage führt die Regeln verallgemeinert. Hier stehen die Fälle, an denen

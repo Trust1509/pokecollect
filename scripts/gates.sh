@@ -44,7 +44,7 @@ backend_gate() {
     -e APP_PASSWORD_HASH='$2b$12$DeEohIVnaJLbl/RfAGZYjONLbnSdt4h0PByR61DSe87ZU3tmaJb9G' \
     -e IMAGES_DIR=/tmp/test-images \
     pokecollect-api-gate \
-    sh -c "mkdir -p /tmp/test-images && pip install --quiet -r requirements-dev.txt && python -m pytest tests -q" \
+    sh -c "mkdir -p /tmp/test-images && pip install --quiet --require-hashes -r requirements-dev.txt && python -m pytest tests -q" \
     || status=$?
 
   docker rm -f pokecollect-gate-db >/dev/null

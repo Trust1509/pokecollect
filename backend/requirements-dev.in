@@ -1,0 +1,10 @@
+# EINGABEDATEI für die Test-Werkzeuge (Gate und CI). Nicht im Prod-Image.
+# Die Prod-Versionen kommen aus der Sperrdatei requirements.txt (-c), so dass
+# Gate/CI exakt das testen, was das Abbild ausliefert. Neu erzeugen: siehe
+# Kopf von requirements.in.
+-c requirements.txt
+-r requirements.in
+pytest==8.3.2
+# Property-based Tests auf die Rechenkerne (#53): erzeugt Eingaben selbst und
+# schrumpft Gegenbeispiele — findet Randfälle, die Beispieltests nicht treffen.
+hypothesis==6.112.1

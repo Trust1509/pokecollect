@@ -33,8 +33,11 @@ jobs:
           python-version: "3.12"
       - name: pip-audit über die Prod-Abhängigkeiten
         run: |
-          pip install pip-audit
-          pip-audit -r backend/requirements.txt --strict
+          # #146 NA1: gesperrt (Prüfsummen), nicht „das Neueste von heute“.
+          pip install --require-hashes -r .github/werkzeuge/pip-audit.txt
+          # --disable-pip: sonst lädt pip-audit pip/wheel/setuptools ungeprüft in
+          # seine eigene Umgebung (#146 Arbiter); geht nur mit gehashter Datei.
+          pip-audit -r backend/requirements.txt --strict --disable-pip
 
   npm-audit:
     timeout-minutes: 15
@@ -96,13 +99,14 @@ jobs:
           python-version: "3.12"
       - name: App-Abhängigkeiten installieren
         working-directory: backend
-        run: pip install -r requirements.txt
+        run: pip install --require-hashes -r requirements.txt
       - name: Schemathesis in eigenem venv (keine Dep-Kollision mit der App)
         # Die App pinnt fastapi/pydantic/httpx hart (==) — Schemathesis 4.x
         # daneben zu installieren würde sie verbiegen. Eigenes venv, HTTP-Zugriff.
         run: |
           python -m venv /tmp/stenv
-          /tmp/stenv/bin/pip install --quiet "schemathesis>=4,<5"
+          # #146 NA1: gesperrt (Prüfsummen); Bereich >=4,<5 steht in schemathesis.in.
+          /tmp/stenv/bin/pip install --quiet --require-hashes -r .github/werkzeuge/schemathesis.txt
       - name: App starten (echtes Postgres, Wegwerf)
         working-directory: backend
         run: |

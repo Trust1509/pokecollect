@@ -10,9 +10,17 @@
 #   `docker run --rm -v "$PWD/web":/w -w /w node:22-alpine npm install
 #   --package-lock-only` laufen lassen, bevor der nächste Release-Build läuft.
 #   Deshalb npm nur MONATLICH und gruppiert — wenig PRs, ein Ritual-Lauf.
-# * pip-PRs: kein Lock-Mechanismus (backend/requirements.txt ist die einzige
-#   Quelle) — direkt mergen, `scripts/gates.sh` prüft den echten Installations-
-#   pfad gegen Postgres.
+# * pip-PRs (#146): backend/requirements.in und requirements-dev.in sind die
+#   Eingaben, requirements.txt und requirements-dev.txt die daraus mit
+#   `pip-compile --generate-hashes` erzeugten Sperrdateien (alle transitiven
+#   Pakete, Prüfsummen; Kommando am Kopf von requirements.in). Belegt:
+#   pip-compile steht in der Ökosystem-Tabelle der Dependabot-Doku (docs.github.com
+#   → Supported ecosystems → „pip and pip-compile“). ANNAHME, nicht gelesen:
+#   dass Dependabot die Prüfsummen dabei mit neu erzeugt — den ersten PR darauf
+#   prüfen. Ändert ein PR nur eine
+#   `.in`-Datei und nicht die `.txt`, ist er unvollständig — die Sperrdatei
+#   im Container neu erzeugen, dann mergen. `scripts/gates.sh` installiert mit
+#   --require-hashes und prüft so den echten Pfad gegen Postgres.
 # ══ DAUERREGEL (Owner, 02.09.2026 — ersetzt die Notbremse vom 14.08.) ═══════
 # Versions-Updates laufen wieder, aber gedrosselt: `interval` bleibt MONTHLY,
 # `open-pull-requests-limit: 1` je Ökosystem. Hintergrund: Dependabot rebaset
@@ -38,6 +46,22 @@ updates:
     directory: "/backend"
     schedule:
       interval: "monthly"
+    # #146/#144: opentelemetry-api steht ausdrücklich in requirements.in. 1.46.0
+    # brach am 04.12.2026 jeden Request (fastapi/telemetry); die Version wird
+    # zusammen mit fastapi von Hand angehoben, nicht per PR. ACHTUNG: `ignore`
+    # gilt laut Dependabot-Referenz auch für Sicherheits-Updates.
+    ignore:
+      - dependency-name: "opentelemetry-api"
+    open-pull-requests-limit: 1
+  - package-ecosystem: "pip"
+    # #146 NA1: gesperrte Werkzeuge des Wochen-Scans (pip-audit, schemathesis),
+    # je eine .in/.txt-Paarung mit Prüfsummen — gleiche Takt-, Wartefrist- und
+    # Limit-Regeln wie der pip-Eintrag für /backend.
+    directory: "/.github/werkzeuge"
+    schedule:
+      interval: "monthly"
+    cooldown:
+      default-days: 7
     open-pull-requests-limit: 1
   - package-ecosystem: "npm"
     directory: "/web"

@@ -1,0 +1,60 @@
+# EINGABEDATEI — direkte Abhängigkeiten der App. Die Sperrdatei
+# `requirements.txt` (alle transitiven Pakete, mit Prüfsummen) wird daraus
+# ERZEUGT, nie von Hand bearbeitet (#146, #151).
+#
+# Neu erzeugen (im Container, Python 3.12 wie das Abbild; Netz nötig), im
+# Ordner backend/ — erst die Prod-Datei, dann die Dev-Datei:
+#
+#   docker run --rm -v "$PWD":/w -w /w python:3.12-slim sh -c \
+#     'pip install -q pip-tools==7.7.0 && \
+#      pip-compile --generate-hashes --allow-unsafe --strip-extras -q -o requirements.txt requirements.in && \
+#      pip-compile --generate-hashes --allow-unsafe --strip-extras -q -o requirements-dev.txt requirements-dev.in'
+#
+# (Git Bash unter Windows: `MSYS_NO_PATHCONV=1` voranstellen und `$PWD` durch
+# `$(cygpath -w "$PWD")` ersetzen.) Danach Zeilenenden prüfen: LF, kein CRLF.
+# pip-tools ist auf 7.7.0 festgelegt (die gemessene Fassung); das Basisabbild
+# bleibt beim Tag python:3.12-slim. Neu erzeugen MUSS bei unveränderter .in und
+# vorhandener Sperrdatei (pip-compile liest sie und behält die Pins; gemessen:
+# 0 Zeilen Unterschied) byte-gleiche Dateien ergeben — ein Unterschied im Diff ist sichtbar und wird
+# vor dem Mergen erklärt, nicht still übernommen.
+# Ein einzelnes Paket anheben: Zeile hier ändern und neu erzeugen; die übrigen
+# Versionen bleiben nur dann stehen, wenn du mit `--upgrade-package` arbeitest
+# oder die alte Sperrdatei vor dem Lauf liegen lässt (pip-compile liest sie).
+#
+# Installiert wird immer mit `--require-hashes`: eine veränderte oder fehlende
+# Zeile bricht die Installation ab, statt still etwas anderes zu laden.
+#
+fastapi==0.162.0
+# #117: starlette ausdrücklich gepinnt — kommt über fastapi, und pip-audit
+# meldete 0.37.2 mit 14 Lücken; ohne Pin wählt pip still irgendeine Version.
+starlette==1.10.0
+# #144: opentelemetry-api ausdrücklich gepinnt — kommt über fastapi 0.162
+# (fastapi/telemetry). Ohne Pin zog pip am 04.12.2026 die 1.46.0; damit scheitert
+# jeder Request in fastapi/telemetry/_asgi.py mit „get_logger() takes 1
+# positional argument“ (CI-Lauf 47411807103 und zwei Panel-Stimmen, gemessen).
+# 1.45.3 lief im Gate-Abbild. Beim fastapi-Update diesen Pin mitprüfen.
+opentelemetry-api==1.45.3
+uvicorn[standard]==0.30.1
+sqlalchemy==2.0.52
+psycopg2-binary==2.9.9
+pydantic==2.14.1
+pydantic-settings==2.16.1
+# #117: PyJWT statt python-jose — python-jose zieht ecdsa mit, für dessen
+# Lücke es keine Korrektur gibt; genutzt wird nur HS256 (api/deps.py, v1/auth.py).
+PyJWT==2.15.1
+passlib[bcrypt]==1.7.4
+# passlib 1.7.4 ist mit bcrypt>=4.1 inkompatibel (Login/Passwortwechsel → 500);
+# ohne Pin zog pip bcrypt 5.x. Beim Wechsel auf bcrypt 5 auch passlib ersetzen.
+bcrypt==4.0.1
+python-multipart==0.0.32
+httpx==0.27.0
+# Cardmarket-OAuth (optionaler Preis-Fallback)
+requests-oauthlib==1.3.1
+apscheduler==3.10.4
+Pillow==13.0.0
+# #117: certifi ausdrücklich gepinnt (kam bisher indirekt und alterte mit der
+# pip-Schicht des Images). 2026.10.19 entfernt kompromittierte Zwischen-
+# zertifikate (GHSA-6q48-6c7w-9gw2).
+certifi==2026.10.23
+# Scan-Variante A (lokale OCR). Gemini (Variante B) läuft per REST über httpx.
+pytesseract==0.3.13

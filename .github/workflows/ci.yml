@@ -83,13 +83,15 @@ jobs:
         with:
           python-version: "3.12"
           # CI-Minuten-Diät (Maßnahme 2): pip-Download-Cache, Key = Hash der
-          # requirements*.txt (built-in der setup-Action). LEITPLANKE 2 ist hier
-          # gegenstandslos — PokéCollect hat keinen Ist-Mengen-Wächter/
-          # requirements.lock (installiert direkt aus requirements.txt).
+          # requirements*.txt (built-in der setup-Action). Seit #146 sind
+          # requirements.txt und requirements-dev.txt vollständige Sperrdateien
+          # (alle transitiven Pakete, Prüfsummen, aus den *.in erzeugt); die
+          # Installation unten verlangt sie mit --require-hashes. Einen
+          # separaten requirements.lock gibt es nicht und braucht es nicht.
           cache: pip
           cache-dependency-path: backend/requirements*.txt
       - name: Abhängigkeiten installieren
-        run: pip install -r requirements-dev.txt
+        run: pip install --require-hashes -r requirements-dev.txt
       - name: Tests
         env:
           DATABASE_URL: postgresql://pokecollect:pokecollect@localhost:5440/pokecollect_test
