@@ -357,12 +357,24 @@ def _ensure_password_configured():
     ohne APP_PASSWORD_HASH wäre sonst mit bekanntem Passwort offen.
     Gültig ist entweder die Env-Var APP_PASSWORD_HASH oder ein per
     In-App-Passwortwechsel gesetzter Hash in der Datenbank.
+    #162: Steht in der Datenbank ein nicht leerer, aber ungültiger Hash, verweigert
+    die App den Start ebenfalls — auch bei gesetzter Umgebung.
     """
-    if os.getenv("APP_PASSWORD_HASH", "").strip():
-        return
-    from app.services.passwort import aktueller_passwort_hash
+    from app.services.passwort import aktueller_passwort_hash, gespeicherter_hash_ungueltig
     db = SessionLocal()
     try:
+        # #162 Punkt 5 (Owner-Entscheid): Ein nicht leerer, aber ungültiger Hash in
+        # der Datenbank verweigert den Start — auch bei gesetztem APP_PASSWORD_HASH
+        # (der frühere Frühpfad übersprang die Datenbank). Der Wert wird nicht
+        # ausgegeben.
+        if gespeicherter_hash_ungueltig(db):
+            raise RuntimeError(
+                "Passwort-Hash in der Datenbank ungültig — Eintrag app_password_hash "
+                "löschen oder neu setzen. Die App startet aus Sicherheitsgründen nicht, "
+                "solange dort ein kaputter Wert steht."
+            )
+        if os.getenv("APP_PASSWORD_HASH", "").strip():
+            return
         if aktueller_passwort_hash(db):  # #150: dieselbe Ableitung wie Login und Wechsel
             return
     finally:

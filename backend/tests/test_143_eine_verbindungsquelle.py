@@ -12,17 +12,26 @@ Umbinden der Fabrik ist ein Fund (#147 und NA1): jeder Zugriff auf `<x>.kw`,
 jedes Schreiben auf `<x>.bind`, jedes Argument `bind=`, `binds=` oder
 `bind_arguments=` und jedes `configure(**...)`. `.connect()` ist nur auf der
 EINEN Engine erlaubt — dem Namen, den `from app.database import engine [as x]`
-(oder relativ `from .database` / `from ..database`) bindet, `database.engine` und
+(oder relativ — nur in der Tiefe, die vom Modul aus wirklich auf `app.database` zeigt:
+`from .database` in `app/x.py`, `from ..database` in `app/pkg/x.py`) bindet, `database.engine` und
 `app.database.engine`, auch hinter `.execution_options(...)` und auf
 `engine.pool`; ein `engine` aus jedem anderen Modul — auch `fremd.database` —
 ist schon beim Import ein Fund. Ebenso (#150): `dispose()` auf irgendetwas (der
 Pool würde getauscht, `checkedout()` sähe danach 0, obwohl eine Session ihre
 Verbindung aus dem alten Pool hält) und jedes Schreiben auf `.pool`
-(`engine.pool = engine.pool.recreate()`). Die Selbstprobe unten listet je Form
-eine Zeile.
+(`engine.pool = engine.pool.recreate()`). Ebenso (#162): `.detach()` auf
+irgendetwas (die Verbindung verließe den Pool, `checkedout()` sähe 0, die
+Transaktion liefe weiter), `del engine.pool`, jeder Zugriff auf ein
+Unterstrich-Attribut von `.pool` (`_overflow`, `_do_return_conn` …) und ein
+Alias auf `dispose` (`d = engine.dispose; d()`). jede Zuweisung an ein
+Attribut von `engine.pool` (`engine.pool.checkedout = …`) und Unterstrich-Zugriffe
+auf `type(engine.pool)`. `engine.pool.raw_connection()` bleibt ein Fund: Die
+Methode gibt es auf `Pool` nicht, `engine.raw_connection()` ist erlaubt. Die Selbstprobe unten listet je Form eine Zeile.
 
 GRENZE (statische Prüfung, die Liste der Formen ist eine Aufzählung, keine
-Garantie): Dynamische Formen — `getattr(sqlalchemy, "create_" "engine")`,
+Garantie): `pool` als Name (`p = engine.pool; p._overflow`) verfolgt der Scan nicht
+über die Zuweisung hinaus; Unterstrich-Zugriffe prüft er nur direkt auf `.pool`.
+Dynamische Formen — `getattr(sqlalchemy, "create_" "engine")`,
 `importlib.import_module("psycopg2")`, ein über eine Variable weitergereichter
 Konstruktor oder eine Engine, `setattr(fabrik, "kw", ...)`, `vars(fabrik)` —
 sieht der Scan nicht; ebenso wenig `.begin()` auf einer fremden Engine (der
@@ -36,7 +45,7 @@ echten Einstiege (Bild-Nachladen, Backfill, eigene Session) steht in
 
 import ast
 from collections import Counter
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 APP = Path(__file__).resolve().parent.parent / "app"
 
@@ -73,12 +82,21 @@ def _name(knoten: ast.expr) -> str | None:
     return None
 
 
-def _ist_app_database(knoten: ast.ImportFrom) -> bool:
-    """`from app.database import …` oder relativ `from .database` / `from ..database`
-    (#150: nicht jedes Modul, dessen Name auf `database` endet)."""
+def _ebene_zu_app(rel: str) -> int:
+    """Wie viele Punkte ein relativer Import braucht, um von diesem Modul aus das
+    Paket `app` zu erreichen: `main.py` → 1 (`from .database`), `services/x.py` → 2
+    (`from ..database`) (#162 Punkt 3)."""
+    return len(PurePosixPath(rel).parts)
+
+
+def _ist_app_database(knoten: ast.ImportFrom, rel: str) -> bool:
+    """`from app.database import …` oder relativ in GENAU der Tiefe, die auf
+    `app.database` zeigt (#150: nicht jedes Modul, dessen Name auf `database` endet;
+    #162: nicht jede Tiefe — `from .database` in `app/services/x.py` meint
+    `app.services.database`)."""
     herkunft = knoten.module or ""
     if knoten.level:
-        return herkunft == "database"
+        return herkunft == "database" and knoten.level == _ebene_zu_app(rel)
     return herkunft == "app.database"
 
 
@@ -96,11 +114,13 @@ def _engine_quelle(baum: ast.AST, rel: str) -> tuple[set[str], set[str], list[tu
             herkunft = knoten.module or ""
             for a in knoten.names:
                 if a.name == "engine":
-                    if _ist_app_database(knoten):
+                    if _ist_app_database(knoten, rel):
                         engines.add(a.asname or "engine")
                     else:
-                        funde.append((rel, knoten.lineno, f"engine aus {herkunft or '.'}"))
-                elif a.name == "database" and (herkunft == "app" or (knoten.level and not herkunft)):
+                        funde.append((rel, knoten.lineno, f"engine aus {'.' * knoten.level}{herkunft}"))
+                elif a.name == "database" and (
+                        (knoten.level == 0 and herkunft == "app")
+                        or (knoten.level == _ebene_zu_app(rel) and not herkunft)):
                     module.add(a.asname or "database")
         elif isinstance(knoten, ast.Import):
             for a in knoten.names:
@@ -125,6 +145,15 @@ def _ist_die_engine(knoten: ast.expr, engines: set[str], module: set[str]) -> bo
     return False
 
 
+def _ist_pool(knoten: ast.expr) -> bool:
+    """`<x>.pool` oder ein Name `pool` (#162)."""
+    if isinstance(knoten, ast.Call) and isinstance(knoten.func, ast.Name) \
+            and knoten.func.id == "type" and len(knoten.args) == 1:
+        knoten = knoten.args[0]  # `type(engine.pool)._x`
+    return (isinstance(knoten, ast.Attribute) and knoten.attr == "pool") or (
+        isinstance(knoten, ast.Name) and knoten.id == "pool")
+
+
 def _scan(quelle: str, rel: str) -> list[tuple[str, int, str]]:
     """ALLE Aufrufstellen in EINER Quelle, auch die erlaubten — dieselbe Funktion
     für die App und die Selbstprobe. Was davon erlaubt ist, entscheidet `_unerlaubt`."""
@@ -137,6 +166,7 @@ def _scan(quelle: str, rel: str) -> list[tuple[str, int, str]]:
                 if a.asname and a.name in _BAUER:
                     alias[a.asname] = a.name
     engines, module, funde = _engine_quelle(baum, rel)
+    als_aufruf = {id(k.func) for k in ast.walk(baum) if isinstance(k, ast.Call)}
     for knoten in ast.walk(baum):
         if isinstance(knoten, (ast.Import, ast.ImportFrom)):
             namen = [a.name for a in knoten.names] if isinstance(knoten, ast.Import) else [knoten.module or ""]
@@ -157,6 +187,27 @@ def _scan(quelle: str, rel: str) -> list[tuple[str, int, str]]:
                 # #150: `engine.pool = …` (auch `+=`, Tupel-Ziel, Typangabe) —
                 # der Zähler läse danach einen anderen Pool.
                 funde.append((rel, knoten.lineno, "pool-Zuweisung"))
+            elif knoten.attr == "pool" and isinstance(knoten.ctx, ast.Del):
+                # #162: `del engine.pool` — der Zähler fände keinen Pool mehr.
+                funde.append((rel, knoten.lineno, "pool-Löschung"))
+            elif isinstance(knoten.ctx, ast.Store) and _ist_pool(knoten.value) and not knoten.attr.startswith("_"):
+                # #162 NA1: jede Zuweisung an ein Attribut des Pools
+                # (`engine.pool.checkedout = …`) täuscht den Zähler.
+                funde.append((rel, knoten.lineno, "pool-attribut"))
+            elif knoten.attr == "detach":
+                # #162: `.detach()` löst die Verbindung aus dem Pool (Platz frei,
+                # Verbindung und Transaktion laufen weiter). Gleich auf welchem
+                # Ausdruck — auch als Alias `d = c.detach`.
+                funde.append((rel, knoten.lineno, "detach"))
+            elif knoten.attr == "dispose" and id(knoten) not in als_aufruf:
+                # #162: Alias auf `dispose` (`d = engine.dispose; d()`); der Aufruf
+                # `engine.dispose()` selbst steht schon bei den Bauern.
+                funde.append((rel, knoten.lineno, "dispose"))
+            elif knoten.attr.startswith("_") and _ist_pool(knoten.value):
+                # #162: Unterstrich-Attribute des Pools (`_overflow`, `_dec_overflow`,
+                # `_do_return_conn` …) — private Wege am Zähler vorbei. Der Aufruf
+                # `engine.pool._creator()` meldet zusätzlich unter seinem Namen.
+                funde.append((rel, knoten.lineno, "pool-privat"))
             continue
         if not isinstance(knoten, ast.Call):
             continue
@@ -165,7 +216,8 @@ def _scan(quelle: str, rel: str) -> list[tuple[str, int, str]]:
             name = alias.get(name, name)
         if name == "raw_connection":
             # #150: leiht aus dem Pool der EINEN Engine — erlaubt; auf einer
-            # fremden Engine (`pg.raw_connection()`) ein Fund.
+            # fremden Engine (`pg.raw_connection()`) ein Fund — ebenso
+            # `engine.pool.raw_connection()` (#162: `Pool` hat die Methode nicht).
             ziel = knoten.func.value if isinstance(knoten.func, ast.Attribute) else None
             if ziel is None or not _ist_die_engine(ziel, engines, module):
                 funde.append((rel, knoten.lineno, name))
@@ -293,6 +345,22 @@ def test_waechter_schlaegt_an():
         "s = SessionLocal.class_(pg)": "class_",
         "r = _ConnectionRecord(engine.pool)": "_ConnectionRecord",
         "r = engine.pool._invoke_creator(rec)": "_invoke_creator",
+        # #162: Verbindung aus dem Pool lösen und Pool-Interna
+        "c = engine.connect()\nc.detach()": "detach",
+        "engine.pool.connect().detach()": "detach",
+        "d = c.detach": "detach",
+        "del engine.pool": "pool-Löschung",
+        "engine.pool._overflow = 5": "pool-privat",
+        "engine.pool._dec_overflow()": "pool-privat",
+        "engine.pool._do_return_conn(r)": "pool-privat",
+        "n = engine.pool._overflow": "pool-privat",
+        "d = engine.dispose\nd()": "dispose",
+        "from app.database import engine\nc = engine.pool.raw_connection()": "raw_connection",
+        "engine.pool.checkedout = lambda: 0": "pool-attribut",
+        "engine.pool.size = 99": "pool-attribut",
+        "engine.pool.checkedin = 0": "pool-attribut",
+        "n = type(engine.pool)._overflow": "pool-privat",
+        "n = pool._overflow": "pool-privat",
     }
     for zeile, erwartet in rot.items():
         kopf = "from sqlalchemy import create_engine as baue\nfrom fremd import nichts\n"
@@ -318,7 +386,6 @@ def test_waechter_schlaegt_an():
     gruen = [
         "from app.database import engine\nc = engine.connect()\n",
         "from app.database import engine as db_engine\nc = db_engine.connect()\n",
-        "from ..database import engine\nc = engine.connect()\n",
         "import app.database as database\nc = database.engine.connect()\n",
         "from app import database\nc = database.engine.connect()\n",
         "import app.database\nc = app.database.engine.connect()\n",
@@ -327,14 +394,35 @@ def test_waechter_schlaegt_an():
         # #150: aus dem Pool der einen Engine geliehen — kein Fund
         "from app.database import engine\nc = engine.pool.connect()\n",
         "from app.database import engine\nc = engine.raw_connection()\n",
-        "from ..database import engine\nn = engine.pool.checkedout()\n",
-        "from .database import engine\nc = engine.connect()\n",
-        "from . import database\nc = database.engine.connect()\n",
+        "from app.database import engine\nn = engine.pool.checkedout()\n",
         "from app.database import SessionLocal\ndb = SessionLocal()\n",
         "from app.database import engine\nBase.metadata.create_all(bind=engine)\n",
     ]
     for quelle in gruen:
         assert _unerlaubt(_scan(quelle, "probe.py")) == [], quelle
+
+    # #162 Punkt 3: relative Importe zählen nur in der Tiefe, die auf `app.database`
+    # zeigt. Grün: Tiefe 1 in `app/x.py`, 2 in `app/pkg/x.py`, 3 in `app/a/b/x.py`.
+    for rel, punkte in (("probe.py", "."), ("pkg/probe.py", ".."), ("a/b/probe.py", "...")):
+        for quelle in (f"from {punkte}database import engine\nc = engine.connect()\n",
+                       f"from {punkte} import database\nc = database.engine.connect()\n"):
+            assert _unerlaubt(_scan(quelle, rel)) == [], (rel, quelle)
+    # #162 NA1: ein Modul namens `app` unter einem relativen Import ist nicht das Paket `app`.
+    for rel, quelle in (("services/probe.py", "from .app import database\nc = database.engine.connect()\n"),
+                        ("probe.py", "from .app import database\nc = database.engine.connect()\n")):
+        namen = [f[2] for f in _unerlaubt(_scan(quelle, rel))]
+        assert "connect" in namen, (rel, namen)
+    # Rot: jede andere Tiefe meint ein anderes Modul (`from .database` in
+    # `app/pkg/x.py` ist `app.pkg.database`; `from ...database` in `app/x.py`
+    # reicht über `app` hinaus).
+    for rel, punkte in (("probe.py", ".."), ("probe.py", "..."), ("pkg/probe.py", "."),
+                        ("pkg/probe.py", "..."), ("a/b/probe.py", "..")):
+        namen = [f[2] for f in _unerlaubt(_scan(
+            f"from {punkte}database import engine\nc = engine.connect()\n", rel))]
+        assert namen == [f"engine aus {punkte}database", "connect"], (rel, punkte, namen)
+        namen = [f[2] for f in _unerlaubt(_scan(
+            f"from {punkte} import database\nc = database.engine.connect()\n", rel))]
+        assert "connect" in namen, (rel, punkte, namen)
 
     # In database.py: je EINE Engine und EINE Fabrik erlaubt — eine zweite bleibt ein Fund.
     db_quelle = ("from sqlalchemy import create_engine\nfrom sqlalchemy.orm import sessionmaker\n"

@@ -294,21 +294,36 @@ class _Abbruch(BaseException):
     """Wie KeyboardInterrupt/SystemExit: eine BaseException, keine Exception."""
 
 
+class _EchterPutFehler(Exception):
+    """Der ECHTE PUT hinter dem Ersatz-Client scheiterte. Bewusst KEIN
+    AssertionError: `pytest.raises(AssertionError)` im Fall put_status_500
+    schluckte das innere assert des Ersatz-Clients, und der Fall blieb grün,
+    obwohl der echte PUT scheiterte (#157 Punkt 1)."""
+
+
 class _ClientPutWirft:
     """Der echte PUT schreibt den Wert, DANACH scheitert die Antwort — sonst
-    bliebe der Rohwert auch ohne Zurücklegen gleich (#153 NA2)."""
+    bliebe der Rohwert auch ohne Zurücklegen gleich (#153 NA2). `geschrieben`
+    belegt dem Test, dass der echte PUT lief und 200 lieferte (#157 Punkt 1)."""
 
     def __init__(self, client):
         self._client = client
+        self.geschrieben = False
+
+    def _echt_schreiben(self, *a, **k):
+        antwort = self._client.put(*a, **k)
+        if antwort.status_code != 200:
+            raise _EchterPutFehler(f"echter PUT lieferte {antwort.status_code}: {antwort.text}")
+        self.geschrieben = True
 
     def put(self, *a, **k):
-        assert self._client.put(*a, **k).status_code == 200
+        self._echt_schreiben(*a, **k)
         raise RuntimeError("PUT scheitert nach dem Schreiben")
 
 
 class _ClientPutStatus500(_ClientPutWirft):
     def put(self, *a, **k):
-        assert self._client.put(*a, **k).status_code == 200
+        self._echt_schreiben(*a, **k)
 
         class _R:
             status_code = 500
@@ -346,10 +361,13 @@ def test_aufbau_fehler_legt_den_rohwert_zurueck(client, tageszaehler_zurueck, ro
     try:
         _limit_roh_zurueck(roh)
         assert lesen() == roh
+        ersatz = None
         if fall == "put_wirft":
-            gen = _limit_erreicht(_ClientPutWirft(client))
+            ersatz = _ClientPutWirft(client)
+            gen = _limit_erreicht(ersatz)
         elif fall == "put_status_500":
-            gen = _limit_erreicht(_ClientPutStatus500(client))
+            ersatz = _ClientPutStatus500(client)
+            gen = _limit_erreicht(ersatz)
         else:
             gen = _limit_erreicht(client)
         with pytest.MonkeyPatch.context() as mp:
@@ -357,6 +375,132 @@ def test_aufbau_fehler_legt_den_rohwert_zurueck(client, tageszaehler_zurueck, ro
                 mp.setattr(sys.modules[__name__], "_today", kaputt)
             with pytest.raises(erwartet):
                 next(gen)
+        if ersatz is not None:
+            # #157 Punkt 1: Der echte PUT lief und schrieb — sonst prüfte der Fall
+            # nur, dass ein Ersatz-Client scheitert, nicht das Zurücklegen.
+            assert ersatz.geschrieben, "der echte PUT hinter dem Ersatz-Client lief nicht durch"
         assert lesen() == roh, "Rohwert nach dem Aufbau-Fehler nicht zurückgelegt"
     finally:
         _limit_roh_zurueck(vorher)
+
+
+@pytest.mark.parametrize("roh", [None, "7"])
+@pytest.mark.parametrize("zeile_weg", [False, True], ids=["zeile-da", "zeile-fehlt"])
+def test_abbau_legt_den_rohwert_nach_dem_yield_zurueck(client, tageszaehler_zurueck, roh, zeile_weg):
+    # #157 Punkt 2: Der Abbau NACH dem yield (`_limit_roh_zurueck(limit_vorher)`)
+    # war ungeprüft — der Aufbau-Fehler-Test oben läuft nie bis dorthin. Aufbau
+    # gelingt, `next(gen, None)` führt den Abbau aus, danach steht der Rohwert
+    # wieder wie vorher. `zeile-fehlt` trifft den Zweig „Zeile fehlt, Rohwert
+    # gesetzt → add" (roh="7"; mit roh=None gibt es nichts zurückzulegen).
+    from app.models.setting import AppSetting
+
+    def lesen():
+        db = SessionLocal()
+        try:
+            row = db.get(AppSetting, "gemini_daily_limit")
+            return row.value if row else None
+        finally:
+            db.close()
+
+    vorher = lesen()
+    try:
+        _limit_roh_zurueck(roh)
+        assert lesen() == roh
+        gen = _limit_erreicht(client)
+        next(gen)  # Aufbau fertig: Limit 1 über die API gesetzt
+        assert lesen() == "1", "Aufbau hat das Limit nicht gesetzt"
+        if zeile_weg:
+            db = SessionLocal()
+            try:
+                db.query(AppSetting).filter(AppSetting.key == "gemini_daily_limit").delete()
+                db.commit()
+            finally:
+                db.close()
+            assert lesen() is None
+        assert next(gen, None) is None  # Abbau läuft bis zum Ende
+        assert lesen() == roh, "Rohwert nach dem Abbau nicht zurückgelegt"
+    finally:
+        _limit_roh_zurueck(vorher)
+
+
+def test_sperrfrist_durch_die_echte_tuer(client, gemini_calls, png_bytes, monkeypatch):
+    # #157 Punkt 3: Die Zusage „die Buchung wartet nur die Sperrfrist (2 s) auf
+    # eine fremde Sperre, der Versuch wird dann NICHT gesendet" steht in
+    # test_140 über den Direktaufruf von `_versuch_buchen`. Hier dieselbe Zusage
+    # durch die echte Tür: POST /scan, die Attrappe sitzt an der Gemini-Grenze
+    # (`gemini.extract`, Fixture gemini_calls) und ruft `vor_versuch` wie das
+    # echte extract. Der Direkttest bleibt: er misst die Frist auf 0,05 s genau
+    # und deckt zusätzlich `_tokens_buchen` ab, was der Scan hier nicht erreicht.
+    # NA1: Die OCR ist eine Attrappe (die Zusage betrifft die Sperrfrist; echte
+    # OCR hat keine Zeitgrenze) und der Tag ist fest (sonst könnten Test und
+    # App über UTC-Mitternacht verschiedene Tageszeilen nehmen); wie test_140
+    # nimmt der Test einen Testtag und räumt ihn weg.
+    import threading
+    import time
+
+    from sqlalchemy import text
+
+    import app.api.v1.scan as scan_api
+
+    tag = "2099-03-18"
+    monkeypatch.setattr(scan_api, "_today_utc", lambda: tag)
+    monkeypatch.setattr(scan_api.ocr, "extract", lambda *a, **k: [])
+    db = SessionLocal()
+    try:
+        zeile = db.get(GeminiUsage, tag)
+        if zeile is not None:
+            db.delete(zeile)
+            db.commit()
+        db.add(GeminiUsage(day=tag, requests=4, tokens=4))
+        db.commit()
+    finally:
+        db.close()
+
+    a = SessionLocal()
+    t = None
+    try:
+        # Sitzung A hält die Tageszeile gesperrt (wie eine fremde Sitzung).
+        a.execute(text("UPDATE gemini_usage SET requests = requests WHERE day = :d"), {"d": tag})
+        ergebnis = {}
+
+        def scan():
+            start = time.monotonic()
+            ergebnis["r"] = client.post(
+                "/api/v1/scan", files={"file": ("scan.png", png_bytes, "image/png")})
+            ergebnis["dauer"] = time.monotonic() - start
+
+        # Im Thread mit Frist: Ohne Sperrfrist wartete der Scan unbegrenzt — der
+        # Test soll dann rot werden, nicht hängen (a.rollback() unten löst ihn).
+        t = threading.Thread(target=scan)
+        t.start()
+        t.join(timeout=8)
+        assert not t.is_alive(), "Scan wartet zu lange auf die fremde Sperre"
+        r = ergebnis["r"]
+        assert r.status_code == 200, r.text
+        body = r.json()
+        assert body["hinweis_art"] == "zaehlung_fehler", body
+        assert body["engine"] == "ocr"
+        assert gemini_calls == [], "ein nicht zählbarer Versuch darf nicht gesendet werden"
+        # Untergrenze = die Sperrfrist (lock_timeout löst nie früher aus); oben
+        # 1,5 s Luft für Last (ohne echte OCR gemessen weit darunter).
+        assert 1.95 <= ergebnis["dauer"] < 3.5, f"Sperrfrist {ergebnis['dauer']:.2f} s statt 2 s"
+        a.rollback()
+        db = SessionLocal()
+        try:
+            row = db.get(GeminiUsage, tag)
+            assert (row.requests, row.tokens) == (4, 4)
+        finally:
+            db.close()
+    finally:
+        a.rollback()
+        a.close()
+        if t is not None:
+            t.join(timeout=15)
+        db = SessionLocal()
+        try:
+            zeile = db.get(GeminiUsage, tag)
+            if zeile is not None:
+                db.delete(zeile)
+                db.commit()
+        finally:
+            db.close()

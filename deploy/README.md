@@ -94,6 +94,11 @@ ln -s /mnt/HDDs/Applications/pokecollect/config/.env \
 > Default-Passwort mehr — ohne gesetzten Hash verweigert die API den Start
 > (Fehlermeldung im Container-Log nennt die Abhilfe).
 >
+> Steht in der Datenbank (Einstellung `app_password_hash`, per In-App-Passwortwechsel
+> gesetzt) ein kaputter Wert, verweigert die API den Start ebenfalls — auch wenn
+> `APP_PASSWORD_HASH` gesetzt ist (#162). Die Meldung im Container-Log nennt den
+> Eintrag, der gelöscht oder neu gesetzt werden muss; der Wert selbst steht nicht im Log.
+>
 > ⚠️ **`$` im Hash als `$$` escapen!** Compose interpoliert die .env-Werte:
 > aus `$2b$12$Xyz…` wird sonst still ein kaputter Hash (WARN „The Xyz variable
 > is not set" beim Start, Login unmöglich). Richtig: `APP_PASSWORD_HASH=$$2b$$12$$Xyz…`

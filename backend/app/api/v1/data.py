@@ -244,6 +244,14 @@ def _validate_payload(raw: bytes) -> dict:
     for name, rows in payload["tables"].items():
         if not isinstance(rows, list) or not all(isinstance(r, dict) for r in rows):
             raise HTTPException(status_code=400, detail=f"Tabelle {name!r} in data.json ist keine Zeilenliste")
+    # #162 Punkt 7: Der Schlüssel einer Einstellung ist nicht leerer Text. Ein
+    # anderer Schlüssel (`["x"]`, `5`, `true`, `null`, `""`) wird abgelehnt.
+    if any(not isinstance(r.get("key"), str) or r.get("key") == ""
+           for r in payload["tables"].get("app_settings", [])):
+        raise HTTPException(
+            status_code=400,
+            detail="Tabelle 'app_settings' in data.json hat einen Schlüssel, der kein nicht leerer Text ist",
+        )
     return payload
 
 
