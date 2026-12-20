@@ -42,7 +42,7 @@ pydantic-settings==2.16.1
 # #117: PyJWT statt python-jose — python-jose zieht ecdsa mit, für dessen
 # Lücke es keine Korrektur gibt; genutzt wird nur HS256 (api/deps.py, v1/auth.py).
 PyJWT==2.15.1
-passlib[bcrypt]==1.7.4
+passlib[bcrypt]==1.9.6
 # passlib 1.7.4 ist mit bcrypt>=4.1 inkompatibel (Login/Passwortwechsel → 500);
 # ohne Pin zog pip bcrypt 5.x. Beim Wechsel auf bcrypt 5 auch passlib ersetzen.
 bcrypt==4.0.1
