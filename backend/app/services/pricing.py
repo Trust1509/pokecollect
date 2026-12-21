@@ -62,7 +62,7 @@ def _is_holo(folierung: Optional[str]) -> bool:
     return "holo" in f
 
 
-def _kette(eigen: str, *paare) -> Optional[float]:
+def _kette_befund(eigen: str, *paare) -> tuple[Optional[float], bool]:
     """
     Der erste gültige Preis einer Kette aus (Produkt, Wert)-Paaren in fester
     Reihenfolge (#156 NA3). `eigen` ist das Produkt der Karte („holo" bei einer
@@ -73,20 +73,26 @@ def _kette(eigen: str, *paare) -> Optional[float]:
       EIGENE Produkt einen kaputten Wert, gilt kein Wert eines ANDEREN Produkts
       (der Holo-Preis 12,50 € würde sonst zum Normalpreis 0,02 €); Werte desselben
       Produkts (avg30 → avg7 …) zählen weiter, der erste gültige gewinnt.
+
+    Rückgabe (preis, kaputt) (#163): `kaputt` ist wahr, wenn KEIN Preis herauskam
+    UND das eigene Produkt einen kaputten Wert hatte — „kaputt", nicht „fehlt". Der
+    Aufrufer darf dann nicht auf eine andere Quelle oder Variante ausweichen (der
+    $-Weg nähme bei Reverse ohne Reverse-$ den Normal-$ und überschriebe den guten
+    Wert). Gilt unabhängig von der Reihenfolge: ist IRGENDEIN Wert des eigenen
+    Produkts kaputt (auch ein späterer), gewinnt kein Wert eines anderen Produkts —
+    ein gültiger Wert des eigenen Produkts darf es weiter (der erste gültige).
     """
-    eigen_kaputt = False
-    for produkt, v in paare:
-        if v is None or ist_nullpreis(v):
-            continue
-        gueltig = preis_aus_fremddaten(v, "cardmarket", _WERT_MAX, _WERT_MIN) is not None
-        if not gueltig:
-            if produkt == eigen:
-                eigen_kaputt = True
-            continue
+    def gueltig(v) -> bool:
+        return preis_aus_fremddaten(v, "cardmarket", _WERT_MAX, _WERT_MIN) is not None
+
+    vorhanden = [(p, v) for p, v in paare if v is not None and not ist_nullpreis(v)]
+    eigen_kaputt = any(p == eigen and not gueltig(v) for p, v in vorhanden)
+    for produkt, v in vorhanden:
         if produkt != eigen and eigen_kaputt:
             continue   # kaputt ≠ fehlt: kein Ausweichen auf ein anderes Produkt
-        return v
-    return None
+        if gueltig(v):
+            return v, False
+    return None, eigen_kaputt
 
 
 def normalize_price_source(value: Optional[str]) -> str:
@@ -107,7 +113,21 @@ def pick_cardmarket_price(
     *,
     hat_echtes_holo: bool = True,
 ) -> Optional[Decimal]:
+    """Nur der Preis von `pick_cardmarket_befund` (siehe dort)."""
+    return pick_cardmarket_befund(cm, folierung, price_source, hat_echtes_holo=hat_echtes_holo)[0]
+
+
+def pick_cardmarket_befund(
+    cm: CardMarketPricing,
+    folierung: Optional[str],
+    price_source: str = "30d_avg",
+    *,
+    hat_echtes_holo: bool = True,
+) -> tuple[Optional[Decimal], bool]:
     """
+    Rückgabe (preis, kaputt): `kaputt` heißt, es gibt keinen Preis, weil das EIGENE
+    Produkt der Karte einen kaputten Wert hat (#163) — nicht, weil er fehlt.
+
     Wählt den Preis je nach Folierung und Preisquelle:
       - "30d_avg": 30-Tage-Durchschnitt (bisherige Logik)
       - "daily":   Tagespreis avg1 (TCGdex-Feld `avg1` bzw. `avg1-holo`),
@@ -121,7 +141,7 @@ def pick_cardmarket_price(
     Basis-Kette (der Reverse-Preis ist dort nicht separat verfügbar).
     """
     if cm is None:
-        return None
+        return None, False
     daily = normalize_price_source(price_source) == "daily"
     ist_reverse = bool(folierung) and "reverse" in folierung.lower()
     holo_kette = _is_holo(folierung) or (ist_reverse and not hat_echtes_holo)
@@ -135,17 +155,19 @@ def pick_cardmarket_price(
         chain_30d = (("holo", cm.avg30_holo), ("n", cm.avg30), ("holo", cm.avg7_holo), ("n", cm.avg7),
                      ("n", cm.avg), ("holo", cm.trend_holo), ("n", cm.trend))
         if daily:
-            val = _kette("holo", ("holo", cm.avg1_holo), ("holo", cm.avg30_holo), ("holo", cm.avg7_holo),
-                         ("n", cm.avg1), ("n", cm.avg30), ("n", cm.avg7), ("n", cm.avg),
-                         ("holo", cm.trend_holo), ("n", cm.trend))
+            val, kaputt = _kette_befund(
+                "holo", ("holo", cm.avg1_holo), ("holo", cm.avg30_holo), ("holo", cm.avg7_holo),
+                ("n", cm.avg1), ("n", cm.avg30), ("n", cm.avg7), ("n", cm.avg),
+                ("holo", cm.trend_holo), ("n", cm.trend))
         else:
-            val = _kette("holo", *chain_30d)
+            val, kaputt = _kette_befund("holo", *chain_30d)
     else:
         chain_30d = (("n", cm.avg30), ("n", cm.avg7), ("n", cm.avg), ("n", cm.trend))
-        val = _kette("n", ("n", cm.avg1), *chain_30d) if daily else _kette("n", *chain_30d)
+        val, kaputt = (_kette_befund("n", ("n", cm.avg1), *chain_30d) if daily
+                       else _kette_befund("n", *chain_30d))
     if val is None:
-        return None
-    return Decimal(str(val))
+        return None, kaputt
+    return Decimal(str(val)), False
 
 
 def _setting_value(db: Session, key: str) -> str:
@@ -173,16 +195,30 @@ def get_cardmarket_credentials(db: Session) -> Optional[CardmarketCredentials]:
     return CardmarketCredentials(*values)
 
 
+# Dritter Zustand neben True/False in der Rückgabe von `_price_for_card` (#163): die
+# €-Quelle ist da, aber der Wert des eigenen Produkts (oder das Preisobjekt, oder ein
+# Variantenflag) ist KAPUTT. Folgen für den Preislauf: kein OAuth-Fallback, $ nur
+# derselben Variante. Plain True/False bleiben wie bisher (geprüft / Ausfall).
+EUR_KAPUTT = "kaputt"
+
+
 async def _price_for_card(
     db: Session, card: PokemonCard, price_source: str = "30d_avg"
-) -> tuple[Optional[Decimal], bool]:
+) -> tuple[Optional[Decimal], bool | str]:
     """
     Holt den Cardmarket-Preis für eine Karte über TCGdex.
 
-    Rückgabe (preis, eur_geprueft): eur_geprueft=False heißt, die €-Quelle war
+    Rückgabe (preis, eur_geprueft): eur_geprueft=EUR_KAPUTT heißt, die Quelle ist da,
+    aber ihr Wert für das EIGENE Produkt der Karte ist kaputt (#163, siehe unten);
+    eur_geprueft=False heißt, die €-Quelle war
     NICHT erreichbar (TCGdex-Ausfall/kaputte Referenz) — der Aufrufer darf dann
     nicht auf den $-Fallback ausweichen, sonst würde ein transienter Ausfall
-    die ganze Sammlung still auf $-Basis umbewerten (Panel-Fund). Eine Karte
+    die ganze Sammlung still auf $-Basis umbewerten (Panel-Fund). Ist die
+    Quelle da, aber kaputt (#163: ein Wert des eigenen Produkts, das Preisobjekt
+    oder ein Variantenflag), ist es EUR_KAPUTT: kaputt ≠ fehlt — kein OAuth-Fallback
+    (er sucht ohne Folierung) und vom $-Weg nur die Variante der Karte selbst (bei
+    Reverse ohne Reverse-$ bleibt der alte Wert, nie der Normal-$). Ein echtes
+    „€ fehlt" geht weiter auf den $-Weg (eur_geprueft=True). Eine Karte
     ohne auflösbares Set gilt als geprüft: dort GIBT es keine €-Quelle.
     """
     set_id = card.set_id
@@ -194,15 +230,25 @@ async def _price_for_card(
     tc = await fetch_tcgdex_card(set_id, card.karten_nr, card.sprache)
     if tc is None:
         return None, False   # Ausfall/nicht auffindbar → NICHT auf $ ausweichen
+    if tc.pricing and tc.pricing.cardmarket_kaputt:
+        return None, EUR_KAPUTT   # #163: Preisobjekt da, aber kein Objekt → kaputt, nicht fehlt
     if not tc.pricing or not tc.pricing.cardmarket:
         return None, True    # Karte da, aber ohne Cardmarket-€ (typisch JP)
     # Reverse-Semantik: ohne echte Holo-Variante sind die -holo-Felder der
     # Reverse-Preis (v1.7.3). FEHLT das variants-Objekt ganz → konservativ wie
     # bisher (Basis-Kette); ein vorhandenes variants ohne holo=True gilt als
     # „kein echtes Holo" (TCGdex liefert die Flags vollständig mit).
+    # #163: Die Kettenwahl hängt NUR bei einer Reverse-Folierung am Flag `holo`
+    # (`hat_echtes_holo`). Ist genau dieses Flag kaputt, ist die Wahl unsicher; jedes
+    # andere kaputte Flag (normal, firstEdition, reverse) ändert die Kette nicht — dann
+    # wird der € wie vor dem Slice geschrieben.
+    if (tc.variants is not None and "holo" in tc.variants.kaputt_flags
+            and "reverse" in (card.folierung or "").lower()):
+        return None, EUR_KAPUTT
     hat_holo = bool(tc.variants.holo) if tc.variants else True
-    return pick_cardmarket_price(tc.pricing.cardmarket, card.folierung, price_source,
-                                 hat_echtes_holo=hat_holo), True
+    preis, kaputt = pick_cardmarket_befund(tc.pricing.cardmarket, card.folierung, price_source,
+                                           hat_echtes_holo=hat_holo)
+    return preis, (EUR_KAPUTT if kaputt else True)
 
 
 def convert_usd_eur(usd: Decimal, rate: Decimal) -> Decimal:
@@ -271,8 +317,8 @@ def _hat_muster_preisprodukt(card: PokemonCard) -> bool:
     return "masterball" in m or "pokeball" in m or "pokéball" in m
 
 
-def variant_usd(row: "TcgdexCatalog", folierung: Optional[str], muster: Optional[str]
-                ) -> tuple[Optional[Decimal], str]:
+def variant_usd(row: "TcgdexCatalog", folierung: Optional[str], muster: Optional[str],
+                *, streng: bool = False) -> tuple[Optional[Decimal], str]:
     """
     Welcher gecachte TCGplayer-$-Preis gehört zur (Folierung, Muster)-Kombi?
     Rückgabe (Preis, Variantenschlüssel) — der Schlüssel benennt die Variante
@@ -286,6 +332,8 @@ def variant_usd(row: "TcgdexCatalog", folierung: Optional[str], muster: Optional
       - Normal → Basispreis.
     Muster zählt nur bei folierter Grundform (Riegel wie in
     _hat_muster_preisprodukt — stale muster an Normal-Karten ignorieren).
+    `streng` (#163): auch die „dokumentierte Näherung" Reverse → Normal entfällt — wer
+    nach einem kaputten €-Wert den $ derselben Variante sucht, darf keine andere nehmen.
     """
     f = (folierung or "").lower()
     m = (muster or "").lower() if "holo" in f else ""
@@ -296,7 +344,7 @@ def variant_usd(row: "TcgdexCatalog", folierung: Optional[str], muster: Optional
     elif _is_holo(folierung):
         val, key = row.price_usd_holo, "holo"
     elif "reverse" in f:
-        if row.price_usd_reverse is not None:
+        if row.price_usd_reverse is not None or streng:
             val, key = row.price_usd_reverse, "reverse"
         else:
             val, key = row.price_usd, "normal"   # dokumentierte Näherung
@@ -306,7 +354,7 @@ def variant_usd(row: "TcgdexCatalog", folierung: Optional[str], muster: Optional
 
 
 def _usd_from_catalog_mit_variante(
-    db: Session, card: PokemonCard
+    db: Session, card: PokemonCard, *, streng: bool = False
 ) -> tuple[Optional[Decimal], Optional[str]]:
     """
     TCGplayer-$-Marktpreis aus dem Katalog-Cache, passend zur Variante der
@@ -322,7 +370,7 @@ def _usd_from_catalog_mit_variante(
         return None, None
     if not _usd_stand_frisch(row.price_usd_updated):
         return None, None
-    return variant_usd(row, card.folierung, card.muster)
+    return variant_usd(row, card.folierung, card.muster, streng=streng)
 
 
 def _usd_from_catalog(db: Session, card: PokemonCard) -> Optional[Decimal]:
@@ -354,12 +402,12 @@ async def refresh_prices_for_cards(db: Session, card_ids: list[int]) -> None:
 
     variante_zuletzt: Optional[str] = None   # Variante des letzten $-Treffers
 
-    async def usd_in_eur(card: PokemonCard) -> Optional[Decimal]:
+    async def usd_in_eur(card: PokemonCard, streng: bool = False) -> Optional[Decimal]:
         """Varianten-$ der Karte in € (Kurs je Lauf gecacht); None wenn nicht
         bepreisbar (kein $/kein Kurs/außerhalb des Wertebereichs). Merkt die
         verwendete Variante für die Quellen-Angabe im Verlauf."""
         nonlocal usd_rate, usd_rate_geholt, variante_zuletzt
-        usd, variante_zuletzt = _usd_from_catalog_mit_variante(db, card)
+        usd, variante_zuletzt = _usd_from_catalog_mit_variante(db, card, streng=streng)
         # 0/negativ = Datenfehler in der Quelle, kein Preis (nie 0 schreiben)
         if usd is None or not usd.is_finite() or usd <= 0:
             return None
@@ -396,17 +444,26 @@ async def refresh_prices_for_cards(db: Session, card_ids: list[int]) -> None:
                         # bleibt auditierbar, auch wenn die Karte später umgestellt
                         # wird („tcgplayer-usd@0.8666/pokeball", v1.8.2).
                         quelle = _usd_quelle(usd_rate, variante_zuletzt)
+                eur_kaputt = False
                 if price is None:
                     price, eur_geprueft = await _price_for_card(db, card, price_source)
-                if price is None:
+                    # #163: kaputter €-Wert ≠ fehlender; Stufen siehe EUR_KAPUTT
+                    eur_kaputt = eur_geprueft == EUR_KAPUTT
+                    if eur_kaputt:
+                        eur_geprueft = True
+                if price is None and not eur_kaputt:
+                    # Der OAuth-Weg sucht nach Namen, ohne Folierung — bei kaputtem
+                    # €-Wert würde er den Holo-Preis durch einen unfolierten ersetzen.
                     price = _cardmarket_oauth_fallback(db, card)
                     if price is not None:
                         quelle = "cardmarket-oauth"
                 # $-Fallback NUR wenn die €-Quelle wirklich geprüft wurde (nicht
                 # bei TCGdex-Ausfall). Varianten-Wahl (inkl. echtem Holo über den
                 # Holofoil-Subtyp) übernimmt _usd_from_catalog (#63).
+                # Bei kaputtem €-Wert nur der $ DERSELBEN Variante (streng): kein
+                # Ausweichen auf eine andere (Reverse ohne Reverse-$ → alter Wert).
                 if price is None and eur_geprueft:
-                    price = await usd_in_eur(card)
+                    price = await usd_in_eur(card, streng=eur_kaputt)
                     if price is not None:
                         quelle = _usd_quelle(usd_rate, variante_zuletzt)
             except Exception as exc:  # noqa: BLE001

@@ -19,7 +19,7 @@ from urllib.parse import urlparse
 
 import httpx
 
-from app.services.zahlen import ganzzahl_aus_text
+from app.services.zahlen import ganzzahl_aus_text, int4_aus_fremddaten
 
 log = logging.getLogger(__name__)
 
@@ -114,8 +114,49 @@ def product_brauchbar(product: dict) -> bool:
     `extendedData` fehlt oder ist eine Liste. Sonst ist das Produkt kaputt und fällt
     weg — es darf weder das Set kippen noch (ohne extendedData) als Sealed durchgehen.
     """
-    return (product.get("name") is None or isinstance(product.get("name"), str)) and (
-        product.get("extendedData") is None or isinstance(product.get("extendedData"), list))
+    name = product.get("name")
+    ed = product.get("extendedData")
+    if name is not None and not isinstance(name, str):
+        return False
+    if ed is not None and not isinstance(ed, list):
+        return False
+    # #163: eine Nummer, die kein Skalar ist (Liste/Objekt), ist kaputt — nicht „keine numerische Nummer"
+    return not any(isinstance(e, dict) and e.get("name") == "Number"
+                   and isinstance(e.get("value"), (list, dict)) for e in (ed or []))
+
+
+def nummer_unlesbar(product: dict) -> bool:
+    """
+    Die Sammelnummer eines (verworfenen) Produkts ist nicht lesbar (#163), obwohl es
+    eine haben könnte: `extendedData` ist kein Array, oder ein `Number`-Eintrag hat
+    einen Wert, der kein Text ist und keine numerische Nummer ergibt (true, 1.0, 1.5),
+    oder leeren Text / nur Leerraum. Nicht unlesbar sind: ein Produkt ganz ohne
+    `Number` (Sealed), `Number: null` (fehlt — wie vor #163 Sealed) und jeder nicht
+    leere Text (TG01/TG30, SVP001, 177a: eine gültige Sondernummer, nur nicht „unsere"
+    — sie darf die Nummern ohne heile Basis nicht dauerhaft einfrieren).
+    """
+    ed = product.get("extendedData")
+    if ed is None:
+        return False
+    if not isinstance(ed, list):
+        return True
+    # Jeder Number-Eintrag wird geprüft, nicht nur der erste (Codex-Funde zum Arbiter-Fix):
+    # ein kaputter Wert an späterer Stelle macht die Nummer ebenso unlesbar.
+    return any(_number_wert_kaputt(e.get("value")) for e in ed
+               if isinstance(e, dict) and e.get("name") == "Number")
+
+
+def _number_wert_kaputt(v) -> bool:
+    """Ein einzelner Number-Wert ist kaputt (#163): Liste/Objekt; leerer Text oder nur
+    Leerraum; ein Nicht-Text (true, 1.0, 1.5), aus dem keine numerische Nummer wird.
+    Nicht kaputt: null (fehlt) und jeder nicht leere Text (Sondernummer TG01, SVP001)."""
+    if v is None:
+        return False
+    if isinstance(v, (list, dict)):
+        return True
+    if isinstance(v, str):
+        return not v.strip()
+    return re.match(r"^0*(\d+)$", str(v).split("/", 1)[0].strip()) is None
 
 
 def product_number(product: dict) -> Optional[str]:
@@ -157,7 +198,12 @@ def product_pattern(product: dict) -> Optional[str]:
     (é, mit/ohne Leerzeichen — Panel-Fund). Rückgabe "pokeball"/"masterball"/None.
     """
     name = product.get("name")
-    n = (name if isinstance(name, str) else "").lower().replace("é", "e").replace(" ", "")
+    # #163: Steuerzeichen (NUL …) im Namen verdecken das Muster-Suffix („Poke\x00 Ball Pattern"):
+    # ohne sie lesen — sonst gälte das Muster-Produkt als Basisprodukt und schriebe seinen
+    # Preis als Normalpreis. (Der Name selbst als Text fällt weiter an `text_aus_fremddaten`
+    # weg; der Preis des Produkts ist davon unberührt, #156 NA1.)
+    n = "".join(c for c in (name if isinstance(name, str) else "") if unicodedata.category(c) != "Cc")
+    n = n.lower().replace("é", "e").replace(" ", "")
     if "masterballpattern" in n:
         return "masterball"
     if "pokeballpattern" in n:
@@ -165,13 +211,58 @@ def product_pattern(product: dict) -> Optional[str]:
     return None
 
 
+def produkt_id(wert) -> Optional[int]:
+    """
+    Produktkennung als Ganzzahl (#163): TCGplayer liefert sie mal als Zahl, mal als
+    Ziffern-Text („15960001") oder als ganzzahlige Kommazahl (15960001.0 — vor #163 traf
+    sie per `==`, das darf kein Rückschritt werden). `int4_aus_fremddaten` ist dieselbe
+    Prüfung wie beim Anlegen der Sealed-Zeile; sie lehnt Kommazahlen bewusst ab, daher
+    hier die Kommazahl vorab auf ihre Ganzzahl abbilden. Alles andere (Text mit
+    Buchstaben oder Leerraum, echte Kommazahl, bool, negativ, über int4, NaN, Liste) ist
+    `None` und trifft nie einen Satz.
+    """
+    if isinstance(wert, float):
+        if wert != wert or wert in (float("inf"), float("-inf")) or wert != int(wert):
+            return None
+        wert = int(wert)
+    return int4_aus_fremddaten(wert)
+
+
+def preissatz_unleserlich(prices: list[dict]) -> bool:
+    """
+    Enthält die Preisgruppe einen Satz mit Preis, dessen Kennung nicht lesbar ist
+    (#163: Leerraum, Liste, Text, bool, fehlt)? Dann ist die Zuordnung unsicher: ein
+    Produkt OHNE Treffer kann dieser Satz sein — „kein Preis" ist dort nicht belegt.
+    """
+    return any(p.get("marketPrice") is not None and produkt_id(p.get("productId")) is None
+               for p in prices)
+
+
+def subtyp_unsicher(prices: list[dict], product_id) -> bool:
+    """
+    Hat ein Preissatz des Produkts einen vorhandenen `subTypeName`, der kein Text ist (#163)? Dann
+    ist nicht zu sagen, ob es der Normal-, Holo- oder Reverse-Preis ist: „sonst der
+    erste Satz" (market_usd_for) schriebe womöglich den Holo-Preis als Normalpreis.
+    """
+    pid = produkt_id(product_id)
+    if pid is None:
+        return False
+    # nur ein VORHANDENER Nicht-Text-Wert ist kaputt; fehlt der Schlüssel oder ist er null,
+    # gilt „fehlt" wie vor dem Slice
+    return any(produkt_id(p.get("productId")) == pid and p.get("marketPrice") is not None
+               and p.get("subTypeName") is not None and not isinstance(p.get("subTypeName"), str)
+               for p in prices)
+
+
 def usd_for_subtype(prices: list[dict], product_id: int, subtype: str) -> Optional[float]:
     """Marktpreis ($) eines Produkts für GENAU einen Subtyp (z. B. 'Holofoil',
-    'Reverse Holofoil'); None ohne passenden Satz (#63)."""
-    if product_id is None:
+    'Reverse Holofoil'); None ohne passenden Satz (#63). Die Kennung wird auf beiden
+    Seiten als Ganzzahl gelesen (#163)."""
+    pid = produkt_id(product_id)
+    if pid is None:
         return None
     for p in prices:
-        if (p.get("productId") == product_id and p.get("subTypeName") == subtype
+        if (produkt_id(p.get("productId")) == pid and p.get("subTypeName") == subtype
                 and p.get("marketPrice") is not None):
             return p.get("marketPrice")
     return None
@@ -236,10 +327,15 @@ def market_usd_for(prices: list[dict], product_id: int) -> Optional[float]:
     Unlimited/1st-Edition getrennt — Unlimited ist die Normalform), sonst der
     erste Satz mit marketPrice (JP-Karten sind oft nur als „1st Edition"
     gelistet). None, wenn kein Preis."""
-    if product_id is None:
-        return None  # sonst würde ein Preissatz ohne productId (== None) matchen
+    # #163: Kennung auf BEIDEN Seiten als Ganzzahl lesen — „15960001" (Text) und
+    # 15960001 (Zahl) sind dasselbe Produkt; vorher traf der Text-Vergleich nicht und
+    # found-or-NULL nullte einen guten Preis. Unbrauchbare Kennung (None, „abc", 1.5,
+    # bool, über int4) trifft nie einen Satz — auch keinen ohne productId.
+    pid = produkt_id(product_id)
+    if pid is None:
+        return None
     rows = [p for p in prices
-            if p.get("productId") == product_id and p.get("marketPrice") is not None]
+            if produkt_id(p.get("productId")) == pid and p.get("marketPrice") is not None]
     if not rows:
         return None
     for prefer in ("Normal", "Unlimited"):

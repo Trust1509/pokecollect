@@ -311,8 +311,11 @@ async def sync_sets() -> dict:
             row.card_count_official = official
         if total is not None:
             row.card_count_total = total
-        serie = tcgdex.serie_pruefen(d)[0]
-        serie = serie or _series_from_logo(_t(src.logo) if src else None)
+        serie, serie_kaputt = tcgdex.serie_pruefen(d)
+        # #163: eine KAPUTTE Serie ist nicht „fehlt": kein Ausweichen auf den Logo-Pfad,
+        # die bestehende series_id bleibt stehen.
+        if not serie_kaputt:
+            serie = serie or _series_from_logo(_t(src.logo) if src else None)
         if serie:
             row.series_id = serie
         logo = _t(d.get("logo")) or (_t(src.logo) if src else None)

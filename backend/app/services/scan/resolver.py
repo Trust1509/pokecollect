@@ -145,14 +145,15 @@ async def _resolve_by_number_only(
 
 def _foil_options(tc) -> list[str]:
     opts: list[str] = []
-    v = tc.variants if tc else None
-    if not v:
+    # #163: nur heile Flags; ein kaputtes zählt als „nicht angeboten" (Grenze, keine Sperre)
+    w = tc.variants_werte() if tc else {}
+    if not w:
         return ["Normal"]
-    if v.normal:
+    if w.get("normal"):
         opts.append("Normal")
-    if v.holo:
+    if w.get("holo"):
         opts.append("Holo")
-    if v.reverse:
+    if w.get("reverse"):
         opts.append("Reverse Holo")
     return opts or ["Normal"]
 
@@ -407,10 +408,10 @@ async def resolve_one(db: Session, read: ScanRawRead, default_lang: str = "DE") 
             rarity=tc.rarity,
             dex_id=dex_id,
             image_url=tcgdex.image_url(tc.image),
-            variants_normal=tc.variants.normal if tc.variants else None,
-            variants_reverse=tc.variants.reverse if tc.variants else None,
-            variants_holo=tc.variants.holo if tc.variants else None,
-            variants_firstedition=tc.variants.firstEdition if tc.variants else None,
+            variants_normal=tc.variants_werte().get("normal"),
+            variants_reverse=tc.variants_werte().get("reverse"),
+            variants_holo=tc.variants_werte().get("holo"),
+            variants_firstedition=tc.variants_werte().get("firstedition"),
         )
         suggested = {
             "kartenname": tc.name or read.name,

@@ -21,7 +21,7 @@ from typing import Any, Optional
 from urllib.parse import quote, urlparse
 
 import httpx
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 from app.services.zahlen import int4_aus_fremddaten, text_aus_fremddaten
 
@@ -88,6 +88,19 @@ class CardMarketPricing(BaseModel):
 class Pricing(BaseModel):
     model_config = {"extra": "ignore"}
     cardmarket: Optional[CardMarketPricing] = None
+    # #163: „fehlt" (null/kein Schlüssel) und „kaputt" (da, aber kein Objekt: Text, Zahl,
+    # Liste) sind zwei Befunde — das Feld `cardmarket` allein sagt es nicht, beides ist None.
+    cardmarket_kaputt: bool = False
+
+    @model_validator(mode="before")
+    @classmethod
+    def _cardmarket_kaputt_merken(cls, data):
+        if isinstance(data, dict):
+            roh = data.get("cardmarket")
+            if roh is not None and not isinstance(roh, (dict, CardMarketPricing)):
+                return {**data, "cardmarket_kaputt": True}
+            return {k: v for k, v in data.items() if k != "cardmarket_kaputt"}
+        return data
     # tcgplayer ist nach Variante verschachtelt ({unit, updated, normal:{marketPrice…},
     # reverse-holofoil:{…}}) und für viele JP-Karten leer — als Rohdict führen und
     # in catalog.catalog_prices robust auslesen (Epic #41, Preis-Anzeige im Katalog).
@@ -110,6 +123,33 @@ class Variants(BaseModel):
     reverse: bool = False
     holo: bool = False
     firstEdition: bool = False
+    # #163: ein Flag, das da, aber kein echter Wahrheitswert ist ("true", 1, 0, Liste), ist
+    # KAPUTT, nicht „False": pydantic-lax nähme "true"/1/0 als Wahrheitswert an. Das Flag
+    # zählt dann als False im Modell, `kaputt_flags` hält fest, WELCHE Flags kaputt sind.
+    # Ein kaputtes Flag betrifft nur seine eigene Information: Aufrufer lesen die Flags
+    # über `TcgdexCard.variants_werte` (nur die heilen) und schreiben kein „False" über
+    # einen guten alten Wert; der Preislauf fragt nur das Flag, das seine Wahl steuert.
+    kaputt_flags: list[str] = []
+
+    @property
+    def kaputt(self) -> bool:
+        return bool(self.kaputt_flags)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _flags_streng(cls, data):
+        if not isinstance(data, dict):
+            return data
+        neu = {k: v for k, v in data.items() if k not in ("kaputt", "kaputt_flags")}   # nie von außen
+        kaputt = []
+        for flag in ("normal", "reverse", "holo", "firstEdition"):
+            if flag in neu and neu[flag] is None:
+                del neu[flag]            # null = fehlt → Standardwert False
+            elif flag in neu and not isinstance(neu[flag], bool):
+                neu[flag] = False
+                kaputt.append(flag)
+        neu["kaputt_flags"] = kaputt
+        return neu
 
 
 class CardCount(BaseModel):
@@ -148,21 +188,42 @@ class TcgdexCard(BaseModel):
     category: Optional[str] = None
     rarity: Optional[str] = None
     illustrator: Optional[str] = None
-    dexId: Optional[list[Any]] = None   # roh; `dex_id` prüft (#156: nicht lax als int lesen)
-
-    @field_validator("dexId", mode="before")
-    @classmethod
-    def _dexid_liste_oder_none(cls, v):
-        return v if isinstance(v, list) else None
+    # roh (#163): `dex_id` prüft (#156: nicht lax als int lesen), `dex_id_fehlt` trennt
+    # „fehlt" von „kaputt" — ein Validator, der Nicht-Listen zu None machte, ließ beides
+    # gleich aussehen, und der gute alte Wert wurde geleert.
+    dexId: Any = None
     set: Optional[SetRef] = None
     variants: Optional[Variants] = None
     pricing: Optional[Pricing] = None
+
+    def variants_werte(self) -> dict[str, bool]:
+        """Die HEILEN Variantenflags, benannt wie die Spaltenendungen (`normal`, `reverse`,
+        `holo`, `firstedition`) (#163). Ein kaputtes Flag fehlt hier — es betrifft nur
+        seine eigene Information; ohne `variants` ist das Ergebnis leer."""
+        v = self.variants
+        if v is None:
+            return {}
+        werte = {"normal": v.normal, "reverse": v.reverse, "holo": v.holo, "firstedition": v.firstEdition}
+        kaputt = {"firstEdition": "firstedition"}
+        return {k: w for k, w in werte.items()
+                if not any(kaputt.get(f, f) == k for f in v.kaputt_flags)}
 
     @property
     def dex_id(self) -> Optional[int]:
         # #137: füllt Integer-Spalten (Katalog, Karte) — außerhalb von
         # 0..INT4_MAX → None statt eines gesprengten Schreibvorgangs.
-        return int4_aus_fremddaten(self.dexId[0]) if self.dexId else None
+        if isinstance(self.dexId, list) and self.dexId:
+            return int4_aus_fremddaten(self.dexId[0])
+        return None
+
+    @property
+    def dex_id_fehlt(self) -> bool:
+        """
+        Die Quelle nennt KEINE Pokédex-Nummer (#163): `dexId` fehlt, ist null oder eine
+        leere Liste. Alles andere ohne brauchbare Zahl (Zahl, Text, Objekt, `false`,
+        `[true]` …) ist KAPUTT, nicht „fehlt" — es leert keinen guten alten Wert.
+        """
+        return self.dexId is None or (isinstance(self.dexId, list) and not self.dexId)
 
 
 class TcgdexSetBrief(BaseModel):
@@ -180,15 +241,20 @@ class TcgdexSetBrief(BaseModel):
 
 def serie_pruefen(detail) -> tuple[Optional[str], bool]:
     """
-    `serie.id` eines Set-Details (#156 NA3): (id, kaputt). Fehlt die Serie ganz, ist
-    es (None, False). Ist sie da, aber keine brauchbare Zeichenkette (Liste, Objekt,
-    Steuerzeichen), ist es (None, True) — das Set lässt sich dann nicht sicher als
-    „Pocket" (digital) ausschließen und wird übersprungen (fail-closed). Vorher wurde
-    die rohe Id als Schlüssel (`in EXCLUDED_SERIES`) benutzt: unhashbar → TypeError
-    kippte den ganzen Sync.
+    `serie.id` eines Set-Details (#156 NA3): (id, kaputt). Fehlt die Serie ganz (null,
+    kein Schlüssel oder ein Objekt ohne `id`), ist es (None, False). Ist sie da, aber
+    kein Objekt (#163: `"serie": "tcgp"`) oder ihre Id keine brauchbare Zeichenkette
+    (Liste, Objekt, Steuerzeichen), ist es (None, True) — das Set lässt sich dann nicht
+    sicher als „Pocket" (digital) ausschließen und wird übersprungen (fail-closed),
+    seine bestehenden Zeilen bleiben unberührt. Vorher wurde die rohe Id als Schlüssel
+    (`in EXCLUDED_SERIES`) benutzt: unhashbar → TypeError kippte den ganzen Sync.
     """
     serie = detail.get("serie") if isinstance(detail, dict) else None
-    if not isinstance(serie, dict) or serie.get("id") is None:
+    if serie is None:
+        return None, False
+    if not isinstance(serie, dict):
+        return None, True   # #163: „serie": "tcgp" (Text statt Objekt) ist kaputt, nicht „fehlt"
+    if serie.get("id") is None:
         return None, False
     sid = text_aus_fremddaten(serie.get("id"), 100)
     return (sid, False) if sid else (None, True)

@@ -133,7 +133,8 @@ P1_STOERER = [
     pytest.param({"set": "x"}, id="set_text"),
     pytest.param({"localId": 7}, id="localid_zahl"),
     pytest.param({"variants": [1]}, id="variants_liste"),
-    pytest.param({"variants": {"holo": "kaputt"}}, id="variants_holo_text"),
+    # #163 NA2: `{"variants": {"holo": "kaputt"}}` gehört nicht mehr hierher — das kaputte Flag sperrt
+    # nur Reverse-Karten (test_163_na1_klasse, test_k5_*); eine Karte ohne Reverse bekommt ihren €.
 ]
 
 

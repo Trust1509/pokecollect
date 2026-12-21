@@ -211,15 +211,9 @@ async def catalog_card_detail(
         detail.rarity = detail.rarity or tc.rarity
         detail.illustrator = detail.illustrator or tc.illustrator
         detail.category = detail.category or tc.category
-        if tc.variants:
-            if detail.variants_normal is None:
-                detail.variants_normal = tc.variants.normal
-            if detail.variants_reverse is None:
-                detail.variants_reverse = tc.variants.reverse
-            if detail.variants_holo is None:
-                detail.variants_holo = tc.variants.holo
-            if detail.variants_firstedition is None:
-                detail.variants_firstedition = tc.variants.firstEdition
+        for k, wert in tc.variants_werte().items():   # #163: nur heile Flags
+            if getattr(detail, f"variants_{k}") is None:
+                setattr(detail, f"variants_{k}", wert)
         # „Beides": model_validate hat oben die GECACHTEN Preise + Zeitstempel
         # gesetzt; ein frischer Live-€ überschreibt sie (mit low/trend). Für $ hat
         # der Live-Abruf bei JP-Karten None → der aus TCGCSV gecachte $ bleibt.

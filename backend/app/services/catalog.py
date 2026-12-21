@@ -58,18 +58,17 @@ def _apply_full(row: TcgdexCatalog, tc) -> None:
     # #156 NA1: Fremdtexte mit Steuerzeichen (NUL …) sprengen den Schub-Commit.
     # NA3: ein vorhandener, aber kaputter Wert überschreibt den guten alten NICHT
     # (kaputt ≠ fehlt); fehlt er in der Quelle ganz, wird wie bisher geleert.
-    if tc.dex_id is not None or not tc.dexId:
+    if tc.dex_id is not None or tc.dex_id_fehlt:
         row.dex_id = tc.dex_id
     for feld in ("rarity", "illustrator", "category"):
         roh = getattr(tc, feld)
         neu = text_aus_fremddaten(roh)
         if neu is not None or roh is None:
             setattr(row, feld, neu)
-    if tc.variants:
-        row.variants_normal = tc.variants.normal
-        row.variants_reverse = tc.variants.reverse
-        row.variants_holo = tc.variants.holo
-        row.variants_firstedition = tc.variants.firstEdition
+    # #163: ein kaputtes Flag ("true", 1 …) schreibt kein „False" über einen guten alten
+    # Wert — und lässt die übrigen, heilen Flags unberührt.
+    for k, wert in tc.variants_werte().items():
+        setattr(row, f"variants_{k}", wert)
     bild = text_aus_fremddaten(tc.image)
     if not row.image and bild:
         row.image = bild
@@ -540,6 +539,13 @@ async def fill_region_from_tcgplayer(db: Session, region: str = "ja") -> dict:
             # („(Poke Ball Pattern)"/„(Master Ball Pattern)" = eigene Produkte).
             # Produkte OHNE Nummer sind SEALED (#46) → in den Sealed-Katalog.
             num_to_slots: dict[str, dict[str, dict]] = {}
+            # #163: Nummern, zu denen ein Produkt verworfen wurde (kaputter Typ). Es ist
+            # nicht „kein Produkt", sondern „Quelle unbrauchbar" — der $-Stand dieser
+            # Nummer bleibt ganz stehen (siehe `gesperrt` unten).
+            gesperrte_nummern: set[str] = set()
+            # #163: ein verworfenes Produkt mit UNLESBARER Nummer — es kann zu jeder Nummer
+            # gehören; Nummern ohne heile Basis behalten dann ihren $-Stand.
+            nummer_unlesbar_verworfen = False
             sealed_products: list[dict] = []
             for p in products:
                 # #156 NA3: Ein Produkt mit falsch typisiertem `name`/`extendedData` fällt
@@ -548,8 +554,23 @@ async def fill_region_from_tcgplayer(db: Session, region: str = "ja") -> dict:
                     if not tcgcsv.product_brauchbar(p):
                         log.warning("TCGplayer-Übernahme %s: Produkt %.80r unbrauchbar – übersprungen.",
                                     region, p.get("productId"))
+                        # Ist die Nummer noch lesbar (`name` kaputt, `extendedData` heil),
+                        # sperrt das Produkt seine Nummer. Ob es Basis- oder Muster-Produkt
+                        # war, sagt der kaputte Name nicht — also die ganze Nummer.
+                        sperr_num = tcgcsv.product_number(p)
+                        if sperr_num:
+                            gesperrte_nummern.add(sperr_num)
+                        elif tcgcsv.nummer_unlesbar(p):
+                            nummer_unlesbar_verworfen = True
                         continue
                     num = tcgcsv.product_number(p)
+                    if not num and tcgcsv.nummer_unlesbar(p):
+                        # #163: ein Produkt MIT Number-Eintrag, aus dem keine Nummer wird
+                        # (true, 1.0, "", Leerraum …; nicht null, nicht Text wie TG01): kein Sealed, kein Fund
+                        # für irgendeine Nummer — wie ein verworfenes Produkt mit unlesbarer
+                        # Nummer behandeln und nicht als Sealed durchwinken.
+                        nummer_unlesbar_verworfen = True
+                        continue
                     if not num:
                         # NUR echte Sealed (Number-Feld fehlt ganz) — Karten mit
                         # nicht-numerischer Nummer (TG01/…, SVP001) sind KEINE
@@ -570,6 +591,8 @@ async def fill_region_from_tcgplayer(db: Session, region: str = "ja") -> dict:
                 except Exception as exc:  # noqa: BLE001 — ein Produkt darf das Set nicht kippen
                     log.warning("TCGplayer-Übernahme %s: Produkt fällt weg: %r", region, exc)
             price_rows = await tcgcsv.get_prices(category, gid)
+            # #163: ein Preissatz mit unlesbarer Kennung macht „kein Treffer" unbelegt.
+            preise_unleserlich = tcgcsv.preissatz_unleserlich(price_rows)
             touched = False
             # #156: Zähler erst nach dem Commit zu den Läufen addiert.
             set_prices = set_images = set_sealed_neu = 0
@@ -648,14 +671,42 @@ async def fill_region_from_tcgplayer(db: Session, region: str = "ja") -> dict:
                         # Liste, über int4, bool, fehlend), trifft keinen Preissatz — das ist
                         # NICHT „kein Preis", sondern „Quelle unbrauchbar": der alte $-Stand
                         # bleibt samt Stempel (kaputt ≠ fehlt).
-                        if p is not None and int4_aus_fremddaten(pid) is None:
+                        if p is not None and tcgcsv.produkt_id(pid) is None:
+                            usd_kaputt = True
+                        # #163: Ein verworfenes Produkt dieser Nummer sperrt den $-Stand
+                        # der Karte als GANZES (alle fünf Spalten + Stempel). Der Stempel
+                        # gilt für alle $-Spalten zugleich (NA2 R4) — schriebe ein heiles
+                        # Muster-Produkt allein seinen Preis, hielte der frische Stempel die
+                        # alten Basis-/Holo-Preise für aktuell. Das Muster-Produkt schreibt
+                        # wieder, sobald das verworfene Produkt der Nummer wieder heil ist.
+                        if key in gesperrte_nummern:
+                            usd_kaputt = True
+                        # Verworfenes Produkt mit unlesbarer Nummer: nur Nummern mit heiler
+                        # Basis schreiben normal (ein Muster-Produkt allein reicht nicht).
+                        if nummer_unlesbar_verworfen and p is None:
                             usd_kaputt = True
                         sp_pid_kaputt = any(
-                            slots.get(n_) is not None and int4_aus_fremddaten(slots[n_].get("productId")) is None
+                            slots.get(n_) is not None and tcgcsv.produkt_id(slots[n_].get("productId")) is None
                             for n_ in ("pokeball", "masterball"))
                         if sp_pid_kaputt:
                             usd_kaputt = True
                         if price_rows:
+                            # #163: kaputter `subTypeName` → die Zuordnung Normal/Holo/Reverse
+                            # ist unsicher („sonst der erste Satz" nähme den Holo-Preis als
+                            # Normalpreis): der $-Stand der Karte bleibt ganz stehen. Ebenso
+                            # eine Karte OHNE Treffer neben einem unlesbaren Preissatz.
+                            slot_pids = [pid] + [slots[n_].get("productId") for n_ in ("pokeball", "masterball")
+                                                 if slots.get(n_) is not None]
+                            if any(tcgcsv.subtyp_unsicher(price_rows, x) for x in slot_pids):
+                                usd_kaputt = True
+                            if preise_unleserlich:
+                                if p is not None and tcgcsv.market_usd_for(price_rows, pid) is None:
+                                    usd_kaputt = True
+                                for n_ in ("pokeball", "masterball"):
+                                    sp_ = slots.get(n_)
+                                    if sp_ is not None and tcgcsv.market_usd_for(
+                                            price_rows, sp_.get("productId")) is None:
+                                        usd_kaputt = True
                             _usd("price_usd", tcgcsv.market_usd_for(price_rows, pid)
                                  if p is not None else None)
                             _usd("price_usd_holo", tcgcsv.usd_for_subtype(
@@ -723,10 +774,12 @@ async def fill_region_from_tcgplayer(db: Session, region: str = "ja") -> dict:
                         img_s = tcgcsv.hires_image_url(sp)
                         if img_s:
                             row_s.image_url = img_s
-                        # Preissätze mit der ROHEN Kennung suchen (Vergleich per ==, wie
-                        # vorher): ein Text-productId „123" findet seinen Text-Preissatz.
-                        # Nullpreis = kein Preis; kaputt = alter Preis und Stempel bleiben.
-                        roh_s = tcgcsv.market_usd_for(price_rows, roh_id)
+                        # Preissätze mit der Kennung suchen, auf beiden Seiten als Ganzzahl
+                        # gelesen (#163: Text „123" und Zahl 123 sind dieselbe Kennung).
+                        # Nullpreis = kein Preis; kaputt (auch ein kaputter `subTypeName`)
+                        # = alter Preis und Stempel bleiben.
+                        roh_s = (None if tcgcsv.subtyp_unsicher(price_rows, roh_id)
+                                 else tcgcsv.market_usd_for(price_rows, roh_id))
                         usd_s = (None if ist_nullpreis(roh_s)
                                  else preis_aus_fremddaten(roh_s, f"sealed {spid}"))
                         if usd_s is not None:

@@ -148,11 +148,8 @@ def apply_card_to_model(card: PokemonCard, tc: TcgdexCard, *, overwrite_image: b
         card.dex_id = tc.dex_id
     if tc.illustrator:
         card.illustrator = tc.illustrator
-    if tc.variants:
-        card.variants_normal = tc.variants.normal
-        card.variants_reverse = tc.variants.reverse
-        card.variants_holo = tc.variants.holo
-        card.variants_firstedition = tc.variants.firstEdition
+    for k, wert in tc.variants_werte().items():   # #163: nur heile Flags
+        setattr(card, f"variants_{k}", wert)
     if overwrite_image:
         url = tcgdex.image_url(tc.image)
         if url:
