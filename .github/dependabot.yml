@@ -13,7 +13,7 @@
 #     Exit 3 ist hier erwartet, kein Fehler: den GANZEN Diff lesen, die
 #     Übernahme mit dem Owner klären, die Sperrdateien neu erzeugen (nächster
 #     Punkt) und die eigenen Gates fahren.
-#   - pip `/.github/werkzeuge` (pip-audit, schemathesis) und github-actions:
+#   - pip `/.github/werkzeuge` (pip-audit, schemathesis, pip-tools) und github-actions:
 #     Diese Dateien stehen nicht in VERTRAUT, das Skript läuft durch.
 # * Sperrdateien im Container NEU erzeugen, nicht aus dem PR übernehmen:
 #   - npm in `node:22-alpine` (CLAUDE.md, „Build, Gates, Teststand“ — lokal

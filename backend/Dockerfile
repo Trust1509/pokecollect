@@ -11,7 +11,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 COPY requirements.txt .
 # #146: --require-hashes — jede Zeile der Sperrdatei hat eine Prüfsumme, ein
 # fehlendes oder verändertes Paket bricht den Bau ab (statt still nachzuladen).
-RUN pip install --no-cache-dir --require-hashes -r requirements.txt
+# #160: --only-binary=:all: — nur fertige Pakete (Wheels); ein sdist würde beim
+# Bau Fremdcode (setup.py/Build-Backend) ausführen und kommt nicht mehr in Frage.
+RUN pip install --no-cache-dir --only-binary=:all: --require-hashes -r requirements.txt
 
 COPY app/ ./app/
 

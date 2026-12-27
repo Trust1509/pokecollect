@@ -694,10 +694,14 @@ Struktur unter anderem Namen?**
 **Hausbeleg #146 (Lieferkette):** Dieselbe Struktur — ein Paket, das nur
 indirekt kommt und dessen Version still wandert — wurde je Fall einzeln mit
 einem Pin „repariert": starlette (#117, 14 Lücken in der gewählten Version),
-bcrypt (passlib-Bruch), certifi (#117), opentelemetry-api (#144, 04.12.2026:
-pip zog still 1.46.0, jeder Request scheiterte) und httptools (0.8.0 → 0.9.0
-änderte Verhalten ohne Diff). Jeder Fall bekam einen Pin für genau dieses
-Paket; das nächste indirekte Paket war wieder ungepinnt. Die Antwort auf die
+bcrypt (passlib-Bruch), certifi (#117) und opentelemetry-api (#144,
+04.12.2026: pip zog still 1.46.0, jeder Request scheiterte). Jeder dieser
+Fälle bekam einen Pin für genau dieses Paket; das nächste indirekte Paket war
+wieder ungepinnt. (Ein weiterer Fall derselben Struktur stammt **nicht aus
+diesem Repo**, sondern aus einem anderen Projekt des Owners: Dort änderte
+httptools mit dem Sprung von 0.8.0 auf 0.9.0 das Verhalten, ohne dass ein Diff
+es zeigte. Er ist hier nicht belegt und zählt als Hinweis, nicht als
+Hausbeleg.) Die Antwort auf die
 Struktur statt auf den Fall: eine **vollständige Sperrdatei mit Prüfsummen**
 (`backend/requirements.in` → `requirements.txt`, erzeugt mit
 `pip-compile --generate-hashes`; Installation immer mit `--require-hashes`),

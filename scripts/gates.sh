@@ -17,6 +17,13 @@ host_path() {
 }
 
 backend_gate() {
+  # #160: Sperrdateien neu erzeugen und vergleichen (Netz nur im Wegwerf-
+  # Container; Exit 1 = Abweichung, 2 = Infrastruktur — beides bricht ab). Im
+  # Backend-Gate statt in der CI allein, weil der Test (test_146) nur offline
+  # prüft; die CI fährt dieselbe Probe als eigenen Schritt im Backend-Job.
+  # Dauer gemessen rund 20-40 s.
+  echo "── Sperrdateien: Neuerzeugung byte-gleich (scripts/sperrdateien-pruefen.sh) ──"
+  sh "$ROOT/scripts/sperrdateien-pruefen.sh"
   echo "── Gate 1/2: Backend (Docker-Build + pytest gegen Wegwerf-Postgres) ──"
   docker build -t pokecollect-api-gate "$(host_path "$ROOT/backend")"
   docker network inspect pokecollect-gate >/dev/null 2>&1 || docker network create pokecollect-gate >/dev/null
@@ -35,16 +42,23 @@ backend_gate() {
   status=0
   # APP_PASSWORD_HASH: bcrypt("teststand") — Start-Guard verlangt ein Passwort
   # (Issue #1). conftest.py überschreibt den Wert ohnehin deterministisch.
+  # #160: Die .in-Dateien und .github/werkzeuge gehören in den Testlauf, damit
+  # test_146 jedes Sperrdatei-Paar (.in gegen .txt) prüft; SPERRDATEIEN_PFLICHT=1
+  # macht eine fehlende Datei rot statt zum Überspringen (wie CI=true in der CI).
   docker run --rm --network pokecollect-gate \
     -v "$(host_path "$ROOT/backend/tests"):/app/tests" \
     -v "$(host_path "$ROOT/backend/requirements-dev.txt"):/app/requirements-dev.txt" \
     -v "$(host_path "$ROOT/backend/requirements.txt"):/app/requirements.txt" \
+    -v "$(host_path "$ROOT/backend/requirements-dev.in"):/app/requirements-dev.in:ro" \
+    -v "$(host_path "$ROOT/backend/requirements.in"):/app/requirements.in:ro" \
+    -v "$(host_path "$ROOT/.github/werkzeuge"):/.github/werkzeuge:ro" \
+    -e SPERRDATEIEN_PFLICHT=1 \
     -e DATABASE_URL=postgresql://pokecollect:pokecollect@pokecollect-gate-db:5432/pokecollect_test \
     -e JWT_SECRET=gate-secret \
     -e APP_PASSWORD_HASH='$2b$12$DeEohIVnaJLbl/RfAGZYjONLbnSdt4h0PByR61DSe87ZU3tmaJb9G' \
     -e IMAGES_DIR=/tmp/test-images \
     pokecollect-api-gate \
-    sh -c "mkdir -p /tmp/test-images && pip install --quiet --require-hashes -r requirements-dev.txt && python -m pytest tests -q" \
+    sh -c "mkdir -p /tmp/test-images && pip install --quiet --only-binary=:all: --require-hashes -r requirements-dev.txt && python -m pytest tests -q" \
     || status=$?
 
   docker rm -f pokecollect-gate-db >/dev/null

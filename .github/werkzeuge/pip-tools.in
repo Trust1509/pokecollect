@@ -1,0 +1,12 @@
+# EINGABE für die Neuerzeugungs-Probe scripts/sperrdateien-pruefen.sh (#160):
+# Das Werkzeug, mit dem ALLE Sperrdateien (backend/requirements*.txt und die
+# hier unter .github/werkzeuge/) erzeugt werden, ist selbst gesperrt — mit
+# Prüfsummen, installiert mit --require-hashes. Die Version ist die, mit der die
+# Sperrdateien erzeugt wurden (gemessen: byte-gleiche Neuerzeugung). Eine
+# Anhebung ist ein eigener Schritt: erst hier ändern und diese .txt neu
+# erzeugen, dann ALLE anderen Sperrdateien neu erzeugen — die Probe zeigt jede
+# Abweichung. Neu erzeugen (Python 3.12 wie der Rest; Netz nötig):
+#
+#   docker run --rm -v "$PWD":/w -w /w python:3.12-slim sh -c \
+#     'pip install -q pip-tools==7.7.0 && pip-compile --generate-hashes --allow-unsafe --strip-extras -q -o pip-tools.txt pip-tools.in'
+pip-tools==7.7.0

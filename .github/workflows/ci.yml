@@ -91,7 +91,12 @@ jobs:
           cache: pip
           cache-dependency-path: backend/requirements*.txt
       - name: Abhängigkeiten installieren
-        run: pip install --require-hashes -r requirements-dev.txt
+        run: pip install --only-binary=:all: --require-hashes -r requirements-dev.txt
+      # #160: Sperrdateien neu erzeugen (pip-compile im Wegwerf-Container) und
+      # byte-gleich vergleichen — der Test unten sieht nur, was offline sichtbar
+      # ist. Exit 1 = Abweichung, 2 = Infrastruktur (Netz/Docker); beides rot.
+      - name: Sperrdateien neu erzeugen und vergleichen
+        run: sh ../scripts/sperrdateien-pruefen.sh
       - name: Tests
         env:
           DATABASE_URL: postgresql://pokecollect:pokecollect@localhost:5440/pokecollect_test
