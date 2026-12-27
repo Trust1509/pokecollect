@@ -27,7 +27,12 @@
 #   - `node_modules/` und `web/.next/` im Baum: Sie lägen per `COPY . .` über
 #     den vertraut installierten Abhängigkeiten.
 # Dann packt es selbst in einen Wegwerf-Ordner aus und prüft die Tar-Liste
-# zusätzlich auf Link-Einträge.
+# zusätzlich auf Link-Einträge. Nach dem Auspacken vergleicht es die DATEILISTE des
+# Commits (`git ls-tree`) mit den ausgepackten Dateien (#158): fehlt eine, ist eine
+# zu viel, oder liegt etwas anderes als Datei und Ordner da (MSYS-tar ersetzt bei
+# `Kollision` + `kollision/` die Datei still durch den Ordner), ist das Exit 2.
+# Verglichen werden NUR Pfade — nicht Inhalt, nicht Modus und nicht die
+# Dateiart eines Ordners; ein Tar, das Inhalte verändert, fällt hier nicht auf.
 #
 # Fremder Code läuft nur in Containern ohne Weg nach draußen:
 #   - Backend-Tests: KEIN Docker-Netz. Das Wegwerf-Postgres läuft mit
@@ -61,7 +66,10 @@
 # zählt erst, wenn der GANZE Diff gelesen ist. Rot dagegen ist belastbar.
 # Gate P (Prozess-Skripte) läuft hier nicht; deren Änderungen werden gelesen.
 #
-# NETZPROBE VOR JEDEM LAUF (scripts/fremd-netzprobe.py, Exit 4 bei Abweichung):
+# NETZPROBE VOR JEDEM LAUF (scripts/fremd-netzprobe.py, Exit 4 bei Abweichung —
+# Exit 1, sobald fremder Code den gemessenen Namensraum berühren kann
+# (FREMD_IM_NETZ: im Stapel ab `up`, im Modus gates ab dem pytest-Lauf), siehe
+# die Tabelle unten):
 #   Selbstprobe im normalen Netz: Internet, Namensauflösung (auch
 #     host.docker.internal) und das Heimnetz-Ziel MÜSSEN erreichbar sein —
 #     sonst ist die Probe blind.
@@ -82,31 +90,127 @@
 # Exit — vollständige Tabelle; jeder Ausgang des Skripts steht hier:
 #   0   grün (zählt erst nach dem Lesen des ganzen Diffs, siehe oben)
 #   1   der FREMDE Code ist rot: sein Bau, seine Tests, Lint, Was-ist-neu, sein
-#       Stapel startet nicht — nur grün/rot, nie aus dem Exit-Code des fremden
+#       Stapel startet nicht — und JEDE Abweichung einer Netz-Messung, nachdem
+#       fremder Code im gemessenen Namensraum läuft (Stapel: ab `up`; gates: ab
+#       dem pytest-Lauf; #158: der Namensraum der db gehört ihm — er kann einen
+#       Port schließen oder in /etc/hosts schreiben und die Messung selbst
+#       kippen) — nur grün/rot, nie aus dem Exit-Code des fremden
 #       Codes abgeleitet (er kann mit `os._exit(125)` beliebige Codes liefern)
 #   2   Aufruf oder Auszug (Links, Filter, fremde .gitattributes, Sonderzeichen,
-#       fehlender FREMD_PROBE_LAN); auch: das Compose-Projekt <projekt> gibt es
+#       fehlender FREMD_PROBE_LAN; `tar -x` scheitert oder der ausgepackte Baum
+#       weicht von der Dateiliste des Commits ab — Dateiname zu lang, Datei und
+#       Ordner in Groß-/Kleinschreibung, #158); auch: das Compose-Projekt <projekt> gibt es
 #       schon (der bestehende Stapel bleibt unberührt); eine vertraute Datei
 #       lässt sich nicht an der Installationszeile teilen (Dockerfile geändert)
 #   3   Bau-/Abhängigkeitsdatei weicht von der vertrauten Kopie ab
-#   4   Netzprobe: die MESSUNG weicht ab (etwas ist erreichbar, das gesperrt
-#       sein muss) — Läuft die Probe gar nicht, ist das 5
+#   4   Netzprobe, bevor fremder Code im gemessenen Namensraum läuft: die MESSUNG
+#       weicht ab (etwas ist erreichbar, das gesperrt sein muss). Danach wird aus
+#       jeder Abweichung eine 1 (siehe dort) — Läuft die Probe gar nicht, ist das 5
 #   5   Infrastruktur, aus EIGENEN Schritten und NUR VOR dem ersten Start fremden
 #       Codes: Docker nicht erreichbar, vertrauter Bau scheitert, Postgres kommt
 #       nicht hoch, Docker-Fehler bei der Probe, und jeder unerwartete Abbruch
-#       unter `set -e` (git/tar/mktemp …, per trap, ab Zeile 1) — kein Urteil über
-#       den fremden Code. Nach dem Start fremden Codes (Gate 0 bzw. Bau der
+#       unter `set -e` (git/mktemp …, per trap, ab dem Neustart — davor Grenzen im
+#       Abschnitt UMGEBUNG; ein scheiterndes
+#       `tar -x` ist 2, kein 5) — kein Urteil über den fremden Code. Nach dem Start fremden Codes (Gate 0 bzw. Bau der
 #       Stapel-Abbilder) wird aus jedem 5 eine 1: Der fremde Code läuft im
 #       Namensraum der DB und kann sie beenden; ein danach scheiternder eigener
 #       Schritt ist nicht als Infrastruktur belegbar
 #   130 Abbruch (INT/TERM)
 # Kein Ausgang endet mit 0, ohne dass alles gelaufen ist (fail-closed).
 set -eu
+# UMGEBUNG-ANFANG
+# Die Umgebung des Aufrufers erreicht kein Host-Werkzeug (#158, NA1): Das Skript
+# startet sich einmal neu, über `env -i` mit einer POSITIVLISTE. Eine Negativliste
+# (nur TAR_OPTIONS, nur GIT_*) ließ jede andere Variable durch, die ein Werkzeug
+# als Befehl oder Konfiguration liest — gemessen: GREP_OPTIONS=-m0 schaltete alle
+# grep-Prüfungen des Auszugs still ab, TAR_OPTIONS=--checkpoint-action=exec=…
+# führte einen Befehl aus, DOCKER_CONFIG=<Ordner mit cli-plugins/docker-compose.exe>
+# ließ docker eine fremde Datei starten. Übernommen wird nur, was die Werkzeuge
+# wirklich brauchen (jede Variable gemessen: docker, git, tar, sh laufen damit):
+#   PATH                       die Werkzeuge werden darüber gefunden; der Aufrufer
+#                              kontrolliert PATH ohnehin (er könnte `sh` selbst
+#                              ersetzen) — Grenze, keine Abwehr
+#   HOME, USERPROFILE, APPDATA, LOCALAPPDATA, ALLUSERSPROFILE
+#   SYSTEMROOT, SYSTEMDRIVE, WINDIR, COMSPEC, TEMP, TMP     (Windows)
+#   PROGRAMFILES, ProgramW6432, ProgramData  der Ordner `Docker\cli-plugins` unter
+#                              Programme: dort liegt `docker compose` (im
+#                              Benutzerordner nicht mehr — siehe DOCKER_CONFIG)
+#   FREMD_PROBE_LAN            Eingabe des Aufrufers, erscheint maskiert
+# NICHT übernommen: DOCKER_HOST, DOCKER_CONTEXT, DOCKER_CONFIG und alles andere.
+# DOCKER_CONFIG setzt der neu gestartete Lauf auf einen frischen, leeren Ordner
+# (nach dem Lauf gelöscht): docker findet `compose` und `buildx` dann nur in den
+# Systemordnern. Folge: der Standard-Kontext `default` (Docker Desktop erreicht
+# ihn unter Windows über docker_engine); wer einen anderen Kontext braucht, muss
+# das Skript anpassen — hier ist nichts davon aus der Umgebung steuerbar.
+# Der Neustart trägt als erstes Argument `--sauber`. Der Marker entscheidet aber
+# NICHTS allein (#158, NA2): Wer das Skript direkt mit `--sauber` aufruft, würde
+# sonst den Neustart überspringen und GREP_OPTIONS, DOCKER_HOST usw. behalten. Darum
+# prüft der Lauf seine EIGENE Umgebung (`umgebung_fremd`): steht eine Variable
+# außerhalb der Liste da, bricht er mit Exit 5 ab (Infrastruktur/Aufruf: nichts
+# wurde angefasst). Abbrechen statt erneut starten, weil ein Neustart, der die
+# Umgebung nicht säubert, endlos liefe; wer die Umgebung säubern will, ruft ohne
+# `--sauber` auf. GRENZEN: PATH kommt vom Aufrufer und bleibt eine Grenze (wer
+# PATH setzt, ersetzt `sh`, `env` und `docker` selbst); die Prüfung sieht nur
+# Namen, nicht Werte (ein vergifteter Wert in HOME oder TEMP bleibt); ein
+# Variablenname mit ungültigen Zeichen zählt als fremd.
+# Geerbte Shell-Funktionen (Git Bash übernimmt exportierte Funktionen als
+# BASH_FUNC_<name>%%; Codex #158 NA2 und Arbiter-Runde: eine Funktion `env`
+# bzw. `[` ersetzte den Neustart, Exit 0 ohne Prüfung) erreichen die Weiche
+# nicht: Sie besteht nur aus `case` (reserviertes Wort) und `exec` (spezieller
+# Eingebauter); beide kann keine Funktion verdecken, und `exec` sucht `env` über
+# PATH, nie unter den Funktionen. Eine Namensliste mit `unset -f` bleibt immer
+# unvollständig und ist deshalb entfallen. Der Neustart läuft über `env -i`, das
+# die BASH_FUNC_-Variablen nicht weitergibt; der neu gestartete Lauf kennt also
+# keine geerbte Funktion. `exec` ersetzt den Prozess: Signale an die PID wirken
+# wie vor #158 auf den laufenden Prüflauf (dessen Trap: Exit 130).
+# GRENZEN (wie PATH, vom Aufrufer gesteuert, nicht vom fremden Code): Fehlen
+# `env` oder `sh`, oder ersetzt PATH sie, kommt ihr roher Exit-Code durch (z. B.
+# 126/127 statt 5). Wer das Skript DIREKT mit `--sauber` und exportierten
+# Funktionen aufruft, kann `umgebung_fremd` täuschen — der Marker ist nur für
+# den Neustart gedacht. Was die Shell schon beim Start liest (SHELLOPTS, PS4 mit
+# xtrace), wirkt im ersten Durchlauf vor jeder Zeile dieses Skripts.
+umgebung_fremd() {  # Namen aller Variablen der Umgebung, die nicht auf der Liste stehen
+  env | sed -n 's/^\([^=]*\)=.*/\1/p' | while read -r _n; do
+    case " PATH HOME USERPROFILE APPDATA LOCALAPPDATA ALLUSERSPROFILE SYSTEMROOT SYSTEMDRIVE WINDIR COMSPEC TEMP TMP PROGRAMFILES ProgramW6432 ProgramData FREMD_PROBE_LAN PWD OLDPWD SHLVL _ MSYSTEM " in
+      *" $_n "*) ;;
+      *) printf '%s ' "$_n" ;;
+    esac
+  done
+}
+case ${1:-} in
+  --sauber) shift ;;
+  *)
+    exec env -i "PATH=$PATH" ${HOME+"HOME=$HOME"} ${USERPROFILE+"USERPROFILE=$USERPROFILE"} \
+      ${APPDATA+"APPDATA=$APPDATA"} ${LOCALAPPDATA+"LOCALAPPDATA=$LOCALAPPDATA"} \
+      ${ALLUSERSPROFILE+"ALLUSERSPROFILE=$ALLUSERSPROFILE"} ${SYSTEMROOT+"SYSTEMROOT=$SYSTEMROOT"} \
+      ${SYSTEMDRIVE+"SYSTEMDRIVE=$SYSTEMDRIVE"} ${WINDIR+"WINDIR=$WINDIR"} ${COMSPEC+"COMSPEC=$COMSPEC"} \
+      ${TEMP+"TEMP=$TEMP"} ${TMP+"TMP=$TMP"} ${PROGRAMFILES+"PROGRAMFILES=$PROGRAMFILES"} \
+      ${ProgramW6432+"ProgramW6432=$ProgramW6432"} ${ProgramData+"ProgramData=$ProgramData"} \
+      ${FREMD_PROBE_LAN+"FREMD_PROBE_LAN=$FREMD_PROBE_LAN"} \
+      sh "$0" --sauber "$@" ;;
+esac
+_fremd="$(umgebung_fremd)" || { echo "FEHLER: Umgebung nicht lesbar — Infrastruktur" >&2; exit 5; }
+if [ -n "$_fremd" ]; then
+  echo "FEHLER: Umgebung nicht sauber (z. B. $(printf '%s\n' $_fremd | head -3 | tr '\n' ' ')… — $(printf '%s\n' $_fremd | wc -l | tr -d ' ') Variablen außerhalb der Liste) — ohne --sauber aufrufen, dann säubert das Skript sie selbst" >&2
+  exit 5
+fi
+DOCKER_CONFIG_ORT="$(mktemp -d)" || { echo "FEHLER: mktemp scheiterte — Infrastruktur" >&2; exit 5; }
+# Ab hier liegt etwas an, das aufgeräumt werden muss; der volle Trap kommt weiter
+# unten und räumt es ebenfalls ab.
+trap 'rm -rf "$DOCKER_CONFIG_ORT"' EXIT
+if command -v cygpath >/dev/null 2>&1; then
+  DOCKER_CONFIG="$(cygpath -w "$DOCKER_CONFIG_ORT")" || { echo "FEHLER: cygpath scheiterte — Infrastruktur" >&2; exit 5; }
+else
+  DOCKER_CONFIG="$DOCKER_CONFIG_ORT"
+fi
+export DOCKER_CONFIG
+# UMGEBUNG-ENDE
 export MSYS_NO_PATHCONV=1
 # Jeder GEPLANTE Ausgang geht über ende()/fehler(); alles andere unter `set -e`
 # (ein git, tar oder mktemp, das scheitert) trifft der EXIT-Trap und wird
 # Exit 5 — nie ein Code, der wie ein Urteil über den fremden Code aussieht. Trap
-# und Aufräumen stehen GANZ OBEN (NA2), damit das ab der ersten Zeile gilt.
+# und Aufräumen stehen so früh wie möglich (NA2): direkt nach dem Abschnitt
+# UMGEBUNG, dessen eigene Ausgänge und Grenzen dort beschrieben sind.
 # EXIT-LOGIK-ANFANG
 GEPLANT=""
 ARBEIT=""; BAUM=""; ABBILDER=""; STAPEL_OFFEN=""; PROBE_N=0; PROJEKT=""; K=""; LAUF=""; LEER_GIT=""
@@ -116,10 +220,23 @@ ARBEIT=""; BAUM=""; ABBILDER=""; STAPEL_OFFEN=""; PROBE_N=0; PROJEKT=""; K=""; L
 # PROGRAM 'kill -TERM 1'`), womit der nächste eigene docker run scheitert (NA2).
 # Dann gilt rot (1), nicht 5.
 FREMD_GESTARTET=""
+# Fremder Code kann den GEMESSENEN Namensraum berühren (Netz-Messung danach = 1, siehe
+# ende()): im Stapel ab `up`, im Modus gates ab dem pytest-Lauf im Namensraum der
+# Test-DB. Gate 0 und die Bauten laufen in eigenen Containern (--network none) und
+# berühren ihn nicht — eine Lücke, die die Messung davor findet, ist ein Netzbefund (4).
+FREMD_IM_NETZ=""
 ende() {
   _code=$1
   if [ "$_code" = 5 ] && [ -n "$FREMD_GESTARTET" ]; then
     echo "   (Exit 5 → 1: ein eigener Schritt scheiterte, nachdem fremder Code gelaufen war — nicht als Infrastruktur belegbar)" >&2
+    _code=1
+  fi
+  # Auch eine abweichende Netz-MESSUNG ist ein Befund über den fremden Code, sobald
+  # er den gemessenen Namensraum berühren kann (#158, NA1/NA2): Der Namensraum der db
+  # gehört ihm dann (geteiltes /etc/hosts, root in der api) — er kann die Messung
+  # selbst kippen. Davor ist eine Abweichung ein Netzbefund: Exit 4.
+  if [ "$_code" = 4 ] && [ -n "$FREMD_IM_NETZ" ]; then
+    echo "   (Exit 4 → 1: die Messung wich ab, nachdem fremder Code im gemessenen Namensraum gelaufen war — ein Befund über den fremden Code)" >&2
     _code=1
   fi
   GEPLANT=1; exit "$_code"
@@ -155,6 +272,7 @@ aufraeumen() {
   [ -z "$ABBILDER" ] || docker rmi $ABBILDER >/dev/null 2>&1 || true
   [ -z "$ARBEIT" ] || rm -rf "$ARBEIT"
   [ -z "$LEER_GIT" ] || rm -rf "$LEER_GIT"
+  [ -z "${DOCKER_CONFIG_ORT:-}" ] || rm -rf "$DOCKER_CONFIG_ORT"
   # Ungeplanter Abbruch unter `set -e`: Infrastruktur (5), nie der rohe Code.
   if [ "$rc" -ne 0 ] && [ -z "$GEPLANT" ]; then
     echo "FEHLER: unerwarteter Abbruch (Exit $rc) — Infrastruktur, kein Urteil über den fremden Code" >&2
@@ -202,16 +320,29 @@ LEER_GIT="$(mktemp -d)"
 #                   $XDG_CONFIG_HOME/git/{config,attributes} und
 #                   $HOME/.gitconfig, $HOME/.config/git/attributes
 #   GIT_CONFIG_NOSYSTEM=1, GIT_CONFIG_GLOBAL=/dev/null  keine System-/Globalkonfiguration
+#   GIT_ATTR_NOSYSTEM=1  keine systemweite Attributdatei (#158): GIT_CONFIG_NOSYSTEM
+#                   schaltet sie NICHT ab (gemessen: die Datei unter Git für Windows,
+#                   etc/gitattributes, wirkte trotzdem); sie könnte export-ignore oder
+#                   filter= auf dem Host setzen. Die Datei selbst legt dieses Skript nie an.
 # Weder SYSTEMROOT noch TEMP/TMP sind nötig (gemessen: ls-tree, archive, diff,
 # merge-base, rev-parse unter Git for Windows 2.55 laufen mit nur PATH+HOME).
 # Dazu core.attributesFile=/dev/null: die globale Attributdatei (export-ignore,
 # filter=) wirkt nicht.
 git_sauber() {
   env -i PATH="$PATH" HOME="$LEER_GIT" XDG_CONFIG_HOME="$LEER_GIT" \
-    GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
+    GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_ATTR_NOSYSTEM=1 \
     git -c core.attributesFile=/dev/null "$@"
 }
 # GIT-SAUBER-ENDE
+# TAR-SAUBER-ANFANG
+# Auch tar läuft mit leerer Umgebung (#158): GNU tar liest TAR_OPTIONS und TAPE
+# aus der Umgebung des Aufrufers; `TAR_OPTIONS=--checkpoint=1
+# --checkpoint-action=exec=…` führte dann einen Befehl auf dem Host aus
+# (gemessen). Nur PATH, wie bei git. docker erbt die Umgebung des neu gestarteten
+# Skripts (Abschnitt UMGEBUNG): nur die Positivliste und ein frisches DOCKER_CONFIG,
+# kein DOCKER_HOST/DOCKER_CONTEXT des Aufrufers.
+tar_sauber() { env -i PATH="$PATH" tar "$@"; }
+# TAR-SAUBER-ENDE
 hp() { if command -v cygpath >/dev/null 2>&1; then cygpath -w "$1"; else printf '%s' "$1"; fi; }
 # git.exe bekommt wegen MSYS_NO_PATHCONV keine umgewandelten Pfade — darum
 # der Windows-Pfad (gemessen 08.12.2026: `git -C /c/…` fand das Repo nicht).
@@ -293,13 +424,33 @@ if [ -s "$SCHLECHT" ]; then
 fi
 g archive --format=tar -o "$(hp "$ARBEIT/auszug.tar")" "$SHA" \
   || fehler "git archive scheiterte (z. B. ein unter Windows ungültiger Pfad wie 'a:b.py' oder 'nul')"
-tar -tvf "$ARBEIT/auszug.tar" > "$ARBEIT/tar-liste.txt"
+tar_sauber -tvf "$ARBEIT/auszug.tar" > "$ARBEIT/tar-liste.txt"
 if grep -qv '^[-d]' "$ARBEIT/tar-liste.txt"; then
   grep -v '^[-d]' "$ARBEIT/tar-liste.txt" >&2
   fehler "Tar-Auszug enthält Einträge, die keine Datei und kein Ordner sind"
 fi
 mkdir "$BAUM"
-tar -xf "$ARBEIT/auszug.tar" -C "$BAUM"
+# Scheitert tar -x (Dateiname zu lang, Kollision durch Groß-/Kleinschreibung),
+# ist das ein Auszugsfehler (2), keine Infrastruktur (5): Der Trap hätte das
+# als 5 beschriftet (#158).
+tar_sauber -xf "$ARBEIT/auszug.tar" -C "$BAUM" \
+  || fehler "Auszug des fremden Baums scheiterte (tar -x, z. B. Dateiname zu lang oder Groß-/Kleinschreibung) — der Baum wird nicht geprüft" 2
+# AUSZUG-PRUEFEN-ANFANG
+# Der Auszug muss dem Commit gleichen (#158): MSYS-tar ersetzt bei `Kollision` +
+# `kollision/` die Datei still durch den Ordner und endet mit 0 — der geprüfte
+# Baum wäre ein anderer als der Commit. Soll = alle Dateipfade des Commits
+# (git ls-tree), Ist = die ausgepackten Dateien; dazu nichts, was weder Datei
+# noch Ordner ist.
+cut -f2- "$LISTE" | LC_ALL=C sort > "$ARBEIT/soll.txt"
+( cd "$BAUM" && find . -type f | sed 's#^\./##' ) | LC_ALL=C sort > "$ARBEIT/ist.txt"
+( cd "$BAUM" && find . ! -type f ! -type d ) > "$ARBEIT/fremdart.txt"
+if ! cmp -s "$ARBEIT/soll.txt" "$ARBEIT/ist.txt" || [ -s "$ARBEIT/fremdart.txt" ]; then
+  echo "FEHLER: Der Auszug weicht vom Commit ab (links nur im Commit, rechts nur ausgepackt):" >&2
+  LC_ALL=C comm -3 "$ARBEIT/soll.txt" "$ARBEIT/ist.txt" | head -20 | sed 's/^/  /' >&2
+  sed 's/^/  Weder Datei noch Ordner: /' "$ARBEIT/fremdart.txt" | head -5 >&2
+  fehler "Der ausgepackte Baum ist nicht der Baum des Commits (z. B. Groß-/Kleinschreibung: Datei und Ordner gleichen Namens) — er wird nicht geprüft" 2
+fi
+# AUSZUG-PRUEFEN-ENDE
 [ -d "$BAUM/backend/app" ] && [ -d "$BAUM/backend/tests" ] && [ -d "$BAUM/web" ] \
   || fehler "Der Commit ist kein Stand dieses Repos (backend/app, backend/tests, web fehlen)"
 echo "✓ Auszug $SHA geprüft (keine Links, keine Filter) und ausgepackt"
@@ -348,6 +499,7 @@ gesperrt=$LAN"
 # öffentlichen Issues): Probe-Ausgaben gehen erst in eine Datei, dann maskiert
 # auf den Schirm. Fester Text statt Muster: awk index() kennt keine Regex.
 maskiert() { awk -v z="$LAN" '{ while ((i = index($0, z)) > 0) $0 = substr($0, 1, i-1) "<heimnetz>" substr($0, i+length(z)); print }' "$1"; }
+# PROBE-ANFANG
 probe() {  # $1 = Bezeichnung, Rest = docker-run-Optionen vor dem Abbild; Ziele in $ZIELE
   bez="$1"; shift
   echo "── Netzprobe: $bez"
@@ -366,6 +518,7 @@ probe() {  # $1 = Bezeichnung, Rest = docker-run-Optionen vor dem Abbild; Ziele 
   fi
   echo "FEHLER: Netzprobe '$bez' weicht ab — Lauf abgebrochen" >&2; ende 4
 }
+# PROBE-ENDE
 ZIELE="schnittstellen=mehr-als-lo erreichbar=1.1.1.1:443 aufloesung-erreichbar=github.com
 aufloesung-erreichbar=host.docker.internal erreichbar=$LAN"
 probe "Selbstprobe im normalen Netz (muss erreichbar melden)"
@@ -435,9 +588,14 @@ if [ "$MODUS" = stapel ]; then
   # Projektordner = die VERTRAUTE Kopie: Compose liest dort `.env` (Variablen,
   # COMPOSE_*); eine `.env` aus dem fremden Stand darf den Stapel nicht
   # steuern. Aus dem Auszug braucht der Stapel keine Datei mehr.
+  FREMD_IM_NETZ=1   # ab `up` teilt fremder Code den Namensraum der db
   compose "$PROJEKT" up -d --no-build --wait db api web || rot_oder_infra "Stapel startet nicht"
   STAPEL_DB="$(compose "$PROJEKT" ps -q db)"
   [ -n "$STAPEL_DB" ] || fehler "db-Container des Stapels nicht gefunden" 5
+  # Der fremde Code läuft hier schon (FREMD_IM_NETZ): Weicht die Messung ab,
+  # ist das Exit 1 (ende() macht aus 4 danach eine 1) — ein Port, der nach
+  # `up --wait` schließt, oder ein Eintrag in /etc/hosts, den api (root) im
+  # geteilten Namensraum der db schreibt, sind Befunde über den fremden Code.
   ZIELE="$GESPERRT erreichbar=127.0.0.1:5432 erreichbar=127.0.0.1:8000 erreichbar=127.0.0.1:3000"
   probe "im Namensraum des Stapels" --network "container:$STAPEL_DB"
   STAPEL_OFFEN=""
@@ -475,10 +633,11 @@ echo "── Backend: vertrautes Abbild + Prüf-Abhängigkeiten, fremder Code sc
 ABBILDER="$ABBILDER $K-api $K-test"
 docker build -q -t "$K-api" "$(hp "$ROOT/backend")" >/dev/null \
   || fehler "Bau des vertrauten Backend-Abbilds scheiterte — Infrastruktur" 5
-printf 'FROM %s-api\nCOPY requirements-dev.txt requirements.txt /app/\nRUN pip install --no-cache-dir --require-hashes -r /app/requirements-dev.txt\n' "$K" \
+printf 'FROM %s-api\nCOPY requirements-dev.txt requirements.txt /app/\nRUN pip install --no-cache-dir --require-hashes --only-binary=:all: -r /app/requirements-dev.txt\n' "$K" \
   | docker build -q -t "$K-test" -f - "$(hp "$ROOT/backend")" >/dev/null \
   || fehler "Bau des vertrauten Test-Abbilds scheiterte — Infrastruktur" 5
 status=0
+FREMD_IM_NETZ=1   # ab hier läuft fremder Code im Namensraum der Test-DB
 docker run --rm --name "$K-c-pytest" --label "pokecollect-fremd-lauf=$LAUF" --network "container:$DB" --read-only --tmpfs /tmp \
   --cap-drop ALL --security-opt no-new-privileges --pids-limit 512 \
   -v "$(hp "$BAUM/backend/app"):/app/app:ro" \

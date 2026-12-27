@@ -77,8 +77,8 @@ erwarte() {
 }
 
 erwarte "commit-msg-Selbstprobe"        '^commit-msg-Selbstprobe gruen: ([0-9]+) Faelle \(mindestens [0-9]+\) mit echten git-commit-Aufrufen .* gegen (.*/)?\.githooks/commit-msg$' 43
-erwarte "Geheimnis-Scan-Selbstprobe"    '^Geheimnis-Scan-Selbstprobe grün: ([0-9]+) Prüfungen in ([0-9]+) Fällen$' 417 59
-erwarte "ci-geheimnisse --selbstprobe" '^ci-geheimnisse-pruefen Selbstprobe grün: ([0-9]+) Verstümmelungen erkannt$' 43
+erwarte "Geheimnis-Scan-Selbstprobe"    '^Geheimnis-Scan-Selbstprobe grün: ([0-9]+) Prüfungen in ([0-9]+) Fällen$' 544 63
+erwarte "ci-geheimnisse --selbstprobe" '^ci-geheimnisse-pruefen Selbstprobe grün: ([0-9]+) Verstümmelungen erkannt$' 66
 erwarte "ci-action-pins --selbstprobe" '^ci-action-pins Selbstprobe grün: ([0-9]+) Verstümmelungen erkannt$' 45
 erwarte "Action-Pins aller Workflows"  '^Action-Pins gruen: ([0-9]+) uses-Zeilen in ([0-9]+) Workflow-Dateien, alle auf Commit gepinnt mit Versionskommentar vX\.Y\.Z$' 14 3
 erwarte "Parität Geheimnis-Scan ci.yml" '^ci\.yml scannt die ganze Historie auf Geheimnisse$'

@@ -2,22 +2,28 @@
 # Eigener Geheimnis-Scanner (#115): gitleaks im Container, immer --redact.
 #
 #   sh scripts/geheimnis-scan.sh bereich <git-log-argumente …>
-#       scannt die HINZUGEFÜGTEN Zeilen und die Nachrichten der genannten
-#       Commits (und annotierten Tags) im Repo des aktuellen Verzeichnisses.
+#       scannt die HINZUGEFÜGTEN Zeilen, die Nachrichten und die KÖPFE der
+#       genannten Commits (und die annotierten Tags) im Repo des aktuellen
+#       Verzeichnisses. Der Kopf (mergetag, author, committer, encoding, gpgsig,
+#       unbekannte Zeilen) kommt roh als Pseudo-Datei „Commit-Kopf“ dazu, und wie
+#       die Nachricht nach `encoding` umgewandelt als „Commit-Kopf, umgewandelt“
+#       (#158); ein Kopf, der sich nicht treu lesen lässt, lehnt ab (Exit 2).
 #       Der Hook .githooks/pre-push ruft so, mit `--stdin`: Die Ausschlüsse
 #       (`^<sha>`, einer je Zeile) kommen dann über die Standardeingabe — als
 #       Argumente sprengten sie ab etwa 750 Refs die Befehlszeile (Blindprüfer
 #       #115, Nacharbeit 1, gemessen).
 #   sh scripts/geheimnis-scan.sh historie [<repo-wurzel>]
-#       scannt die ganze Historie aller Refs samt Commit- und Tag-Nachrichten
-#       (CI-Job „Geheimnisse“).
+#       scannt die ganze Historie aller Refs samt Commit-Köpfen, Commit- und
+#       Tag-Nachrichten (CI-Job „Geheimnisse“).
 #
 # Exit 0: kein Fund. Exit 1: Fund (Regel und Fundstelle stehen in der
 # Ausgabe, der Wert nie). Exit 2: Aufruf- oder Werkzeugfehler — Docker nicht
 # erreichbar, git scheitert, gitleaks bricht ab, Konfiguration fehlt oder hat
 # keine Standardregeln, ein Tag zeigt (auch über andere Tags) auf etwas anderes
 # als einen Commit, eine Commit- oder Tag-Nachricht, die sich nicht treu lesen
-# lässt (Kodierung unbekannt, Umwandlung scheitert, NUL, ungültiges UTF-8; #149).
+# lässt (Kodierung unbekannt, Umwandlung scheitert, NUL, ungültiges UTF-8; #149) —
+# das gilt auch für den Kopf; seine Ablehnung wird erst nach dem Scan gemeldet
+# (ein Fund hat Vorrang, Exit 1).
 # Der Hook lehnt bei 1 UND 2 ab: Ein Scanner, der nicht lief,
 # ist kein grüner Scanner.
 #
@@ -158,6 +164,16 @@ body_roh() {  # $1 = Commit, $2 = Länge des Kopfs in Bytes (aus entsch.txt); Ro
   git cat-file commit "$1" > "$T/c.bin" < /dev/null || fehler "git cat-file commit $1 scheiterte"
   tail -c +$(($2 + 1)) "$T/c.bin" || fehler "tail scheiterte"
 }
+kopf_roh() {  # $1 = Commit, $2 = Länge des Kopfs in Bytes; Rohbytes des Kopfs (samt Leerzeile) nach stdout
+  git cat-file commit "$1" > "$T/c.bin" < /dev/null || fehler "git cat-file commit $1 scheiterte"
+  head -c "$2" "$T/c.bin" || fehler "head scheiterte"
+}
+kopf_ablehnen() { echo "Commit $1: Kopf nicht prüfbar ($2) — Commit mit UTF-8-Kopf neu schreiben" >> "$T/kopf-abgelehnt.txt"; }
+# Nach dem Scan: Ein Kopf, der sich nicht treu lesen ließ, ist nie grün (Exit 2).
+kopf_abgelehnt_pruefen() {
+  [ -s "$T/kopf-abgelehnt.txt" ] || return 0
+  fehler "$(head -1 "$T/kopf-abgelehnt.txt")"
+}
 hat_nul() { tr -d '\000' < "$1" | cmp -s - "$1" && return 1; return 0; }   # 0 = enthält NUL
 nicht_pruefbar() { fehler "Commit $1: Nachricht nicht prüfbar ($2) — Nachricht in UTF-8 neu schreiben"; }
 
@@ -178,12 +194,16 @@ patch_bauen() {
   # UTF-8-Prüfung) und entsch.txt (die Entscheidung, siehe oben). Gezählt wird
   # nach Bytes; die Objekte müssen in der Reihenfolge der Commit-Liste kommen
   # und genau aufgehen.
-  : > "$T/entsch.txt"; : > "$T/rumpf.txt"; : > "$T/u8.txt"
-  LC_ALL=C awk -v m="$MARKE" -v ausg="$T/rumpf.txt" -v u8="$T/u8.txt" -v ent="$T/entsch.txt" '
+  : > "$T/entsch.txt"; : > "$T/rumpf.txt"; : > "$T/u8.txt"; : > "$T/kopf.txt"; : > "$T/ku8.txt"; : > "$T/knul.txt"
+  LC_ALL=C awk -v m="$MARKE" -v ausg="$T/rumpf.txt" -v u8="$T/u8.txt" -v ent="$T/entsch.txt" -v kopfd="$T/kopf.txt" -v ku8="$T/ku8.txt" -v knulf="$T/knul.txt" '
     function trim(s) { gsub(/^[ \t\001\002]+/, "", s); gsub(/[ \t\001\002]+$/, "", s); return s }
+    function sichtbar(s) { gsub(/[^ -~]/, "?", s); return s }
     function entscheide(   d, n) {
       art = "utf8"; arg = ""
       if (!hat_enc) return
+      # Auch bei „UTF-8“ nach dem Normalisieren steht der Kopf im Grund (#158):
+      # „UTF-8 “ mit Leerzeichen ist ein Kopf, kein fehlender.
+      arg = "Kopf encoding \"" sichtbar(enc) "\" gilt als UTF-8"
       d = trim(enc)
       if (d == "") { art = "ablehnen"; arg = "leerer Kodierungs-Kopf"; return }
       if (d !~ /^[A-Za-z0-9._:+-]+$/) { art = "ablehnen"; arg = "Kodierungsname mit Leerraum oder Sonderzeichen"; return }
@@ -192,6 +212,11 @@ patch_bauen() {
     }
     function kopf_ende() {
       entscheide(); kopf = 0
+      print m " ENDE" > kopfd
+      # Der Kopf folgt derselben Regel wie der Rumpf (#158, NA1): UTF-8 (kein
+      # oder gültiger encoding-Kopf) → gültiges UTF-8 und kein NUL, sonst
+      # abgelehnt; andere Kodierung → umwandeln und die Fassung scannen.
+      if (art == "utf8") { printf "%s", khold > ku8; if (knul) print h > knulf }
       printf "%s %s %d %s\n", h, art, (art == "ablehnen" ? 0 : hl), arg > ent
       uf = (art == "utf8")
     }
@@ -201,14 +226,21 @@ patch_bauen() {
       if (NF != 3 || $2 != "commit" || $3 !~ /^[0-9]+$/ || $1 != erw[nobj + 1]) {
         print "Objekt " $1 " lässt sich nicht lesen: " $0 > "/dev/stderr"; bad = 1; exit 3
       }
-      nobj++; h = $1; rest = $3; kopf = 1; hl = 0; hat_enc = 0; uf = 0; print m " " h > ausg; zustand = "inhalt"; next
+      nobj++; h = $1; rest = $3; kopf = 1; hl = 0; hat_enc = 0; uf = 0; khold = ""; knul = 0; print m " " h > ausg; print m " ^" h > kopfd; zustand = "inhalt"; next
     }
     {
       rest -= length($0) + 1
       if (kopf) {
         hl += length($0) + 1
         if ($0 == "") kopf_ende()
-        else if (index($0, "encoding ") == 1 && !hat_enc) { hat_enc = 1; enc = substr($0, 10) }
+        else {
+          # Der ganze Kopf geht als eigene Pseudo-Datei in den Scan (#158):
+          # mergetag (eingebettete Tag-Nachricht samt Fortsetzungszeilen),
+          # author, committer, encoding, gpgsig und unbekannte Kopfzeilen.
+          khold = khold $0 "\n"; if (index($0, "\001")) knul = 1
+          kz = $0; gsub(/\001/, "", kz); gsub(/\002/, "", kz); print kz > kopfd
+          if (index($0, "encoding ") == 1 && !hat_enc) { hat_enc = 1; enc = substr($0, 10) }
+        }
       } else { print > ausg; if (uf) print > u8 }
       if (rest <= 0) { if (kopf) kopf_ende(); print m " ENDE" > ausg; zustand = (rest == 0 ? "trenn" : "") }
     }
@@ -224,7 +256,7 @@ patch_bauen() {
     while read -r h art kl rest; do
       [ "$art" = utf8 ] || continue
       body_roh "$h" "$kl" > "$T/b.bin"
-      iconv -f UTF-8 -t UTF-8 < "$T/b.bin" > /dev/null 2>&1 || nicht_pruefbar "$h" "kein gültiges UTF-8, kein Kodierungs-Kopf"
+      iconv -f UTF-8 -t UTF-8 < "$T/b.bin" > /dev/null 2>&1 || nicht_pruefbar "$h" "kein gültiges UTF-8, ${rest:-kein Kodierungs-Kopf}"
     done < "$T/entsch.txt"
     fehler "UTF-8-Prüfung schlug an, aber kein einzelner Commit wurde gefunden"
   fi
@@ -232,7 +264,7 @@ patch_bauen() {
     while read -r h art kl rest; do
       [ "$art" = utf8 ] || continue
       body_roh "$h" "$kl" > "$T/b.bin"
-      ! hat_nul "$T/b.bin" || nicht_pruefbar "$h" "enthält NUL, Kodierung UTF-8"
+      ! hat_nul "$T/b.bin" || nicht_pruefbar "$h" "enthält NUL, ${rest:-kein Kodierungs-Kopf, also UTF-8}"
     done < "$T/entsch.txt"
   fi
   # 3. Entscheidung wandeln: nach UTF-8 umwandeln (gültig, kein NUL), Fassung
@@ -251,7 +283,33 @@ patch_bauen() {
       { echo "$MARKE ~$h"; cat "$T/b.nonul"; echo; echo "$MARKE ENDE"; } >> "$T/umgew.txt"
     fi
   done < "$T/entsch.txt"
-  cat "$T/rumpf.txt" "$T/umgew.txt" > "$T/bloecke.txt" || fehler "cat scheiterte"
+  # 4. Der Kopf (#158, NA1): dieselbe Regel wie beim Rumpf. Ablehnungen werden
+  #    gesammelt und erst NACH dem Scan gemeldet (kopf_abgelehnt_pruefen): Ein Fund
+  #    hat Vorrang (Exit 1), sonst Exit 2 — nie grün.
+  : > "$T/kopf-abgelehnt.txt"; : > "$T/kumgew.txt"
+  while read -r h; do kopf_ablehnen "$h" "enthält NUL, Kodierung UTF-8"; done < "$T/knul.txt"
+  if ! iconv -f UTF-8 -t UTF-8 < "$T/ku8.txt" > /dev/null 2>&1; then
+    while read -r h art kl rest; do
+      [ "$art" = utf8 ] || continue
+      kopf_roh "$h" "$kl" > "$T/k.bin"
+      iconv -f UTF-8 -t UTF-8 < "$T/k.bin" > /dev/null 2>&1 || kopf_ablehnen "$h" "kein gültiges UTF-8, ${rest:-kein Kodierungs-Kopf}"
+    done < "$T/entsch.txt"
+  fi
+  while read -r h art kl enc; do
+    [ "$art" = wandeln ] || continue
+    kopf_roh "$h" "$kl" > "$T/k.bin"
+    if ! iconv -f "$enc" -t UTF-8 < "$T/k.bin" > "$T/k.utf8" 2> /dev/null; then
+      kopf_ablehnen "$h" "Kodierung '$enc' unbekannt oder Umwandlung scheitert"; continue
+    fi
+    if hat_nul "$T/k.utf8"; then kopf_ablehnen "$h" "umgewandelte Fassung enthält NUL"; continue; fi
+    if ! iconv -f UTF-8 -t UTF-8 < "$T/k.utf8" > /dev/null 2>&1; then kopf_ablehnen "$h" "umgewandelte Fassung ist kein gültiges UTF-8"; continue; fi
+    { echo "$MARKE +$h"; cat "$T/k.utf8"; echo; echo "$MARKE ENDE"; } >> "$T/kumgew.txt"
+    if hat_nul "$T/k.bin"; then
+      tr -d '\000' < "$T/k.bin" > "$T/k.nonul" || fehler "tr scheiterte"
+      { echo "$MARKE -$h"; cat "$T/k.nonul"; echo; echo "$MARKE ENDE"; } >> "$T/kumgew.txt"
+    fi
+  done < "$T/entsch.txt"
+  cat "$T/rumpf.txt" "$T/umgew.txt" "$T/kopf.txt" "$T/kumgew.txt" > "$T/bloecke.txt" || fehler "cat scheiterte"
   LC_ALL=C awk -v m="$MARKE" -v art="Commit-Nachricht" '
     FILENAME == ARGV[1] {
       if ($0 == m " ENDE") { rin = 0; next }
@@ -264,6 +322,9 @@ patch_bauen() {
       print "commit " h; print "+++ b/(" art ")"; printf "%s", txt[h]
       if (("=" h) in txt) { print "+++ b/(" art ", umgewandelt)"; printf "%s", txt["=" h] }
       if (("~" h) in txt) { print "+++ b/(" art ", ohne NUL)"; printf "%s", txt["~" h] }
+      if (("^" h) in txt) { print "+++ b/(Commit-Kopf)"; printf "%s", txt["^" h] }
+      if (("+" h) in txt) { print "+++ b/(Commit-Kopf, umgewandelt)"; printf "%s", txt["+" h] }
+      if (("-" h) in txt) { print "+++ b/(Commit-Kopf, ohne NUL)"; printf "%s", txt["-" h] }
       next
     }
     /^\+\+\+ / { print; next }
@@ -366,9 +427,11 @@ case "$MODUS" in
       tag_kette "$T/patch.txt" "$a"
     done
     if ! zu_pruefen "$T/patch.txt"; then
+      kopf_abgelehnt_pruefen
       echo "Geheimnis-Scan: keine hinzugefügten Zeilen — nichts zu prüfen."; exit 0
     fi
     if stdin_scan "$T/patch.txt" "$KONF"; then
+      kopf_abgelehnt_pruefen
       echo "Geheimnis-Scan: kein Fund in $(grep -c '^commit ' "$T/patch.txt") Commit(s) und Tag(s)."
       exit 0
     fi
@@ -405,9 +468,11 @@ case "$MODUS" in
     # gezählt werden gelesene Tag-Objekte, auch innere, jedes einmal
     tags=$(grep -c "" "$T/tags-gelesen.txt" 2>/dev/null) || tags=0
     if ! zu_pruefen "$T/patch.txt"; then
+      kopf_abgelehnt_pruefen
       echo "Geheimnis-Scan: Historie ohne hinzugefügte Zeilen — nichts zu prüfen."; exit 0
     fi
     if stdin_scan "$T/patch.txt" "$KONF"; then
+      kopf_abgelehnt_pruefen
       echo "Geheimnis-Scan: Historie ohne Fund ($commits Commits und $tags annotierte Tags samt Nachrichten geprüft)."
       exit 0
     fi

@@ -16,8 +16,8 @@ trap 'rm -rf "$TMP"' EXIT
 cat > "$TMP/gut" <<'EOF'
 ── Kopfzeile ──
 commit-msg-Selbstprobe gruen: 43 Faelle (mindestens 43) mit echten git-commit-Aufrufen (-m, -F), gespeicherte Nachricht verglichen, gegen /w/.githooks/commit-msg
-Geheimnis-Scan-Selbstprobe grün: 417 Prüfungen in 59 Fällen
-ci-geheimnisse-pruefen Selbstprobe grün: 43 Verstümmelungen erkannt
+Geheimnis-Scan-Selbstprobe grün: 544 Prüfungen in 63 Fällen
+ci-geheimnisse-pruefen Selbstprobe grün: 66 Verstümmelungen erkannt
 ci-action-pins Selbstprobe grün: 45 Verstümmelungen erkannt
 Action-Pins gruen: 14 uses-Zeilen in 3 Workflow-Dateien, alle auf Commit gepinnt mit Versionskommentar vX.Y.Z
 ci.yml scannt die ganze Historie auf Geheimnisse
@@ -69,9 +69,9 @@ done
 # Jede Zahl: eins unter der Untergrenze, null, unsinnig groß bleibt zulässig
 verstuemmelt "commit-msg 42"     1 's/gruen: 43 Faelle/gruen: 42 Faelle/'
 verstuemmelt "commit-msg 0"      1 's/gruen: 43 Faelle/gruen: 0 Faelle/'
-verstuemmelt "Geheimnis-Scan 416" 1 's/grün: 417 Prüfungen/grün: 416 Prüfungen/'
-verstuemmelt "Geheimnis-Scan 58 Fälle" 1 's/in 59 Fällen/in 58 Fällen/'
-verstuemmelt "ci-geheimnisse 42" 1 's/grün: 43 Verstümmelungen/grün: 42 Verstümmelungen/'
+verstuemmelt "Geheimnis-Scan 543" 1 's/grün: 544 Prüfungen/grün: 543 Prüfungen/'
+verstuemmelt "Geheimnis-Scan 62 Fälle" 1 's/in 63 Fällen/in 62 Fällen/'
+verstuemmelt "ci-geheimnisse 65" 1 's/grün: 66 Verstümmelungen/grün: 65 Verstümmelungen/'
 verstuemmelt "ci-action-pins 44" 1 's/grün: 45 Verstümmelungen/grün: 44 Verstümmelungen/'
 verstuemmelt "Action-Pins 13 Zeilen" 1 's/gruen: 14 uses-Zeilen/gruen: 13 uses-Zeilen/'
 verstuemmelt "Action-Pins 2 Dateien" 1 's/in 3 Workflow-Dateien/in 2 Workflow-Dateien/'

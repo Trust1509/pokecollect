@@ -35,8 +35,8 @@ GIT_CONFIG_GLOBAL=/dev/null
 GIT_CONFIG_NOSYSTEM=1
 export GIT_CONFIG_GLOBAL GIT_CONFIG_NOSYSTEM
 
-MINDEST=417
-MINDEST_FAELLE=59
+MINDEST=544
+MINDEST_FAELLE=63
 
 HIER=$(cd "$(dirname "$0")/.." && pwd)
 QUELLE=${1:-$HIER}
@@ -882,7 +882,9 @@ exit_rc() { ( . "$W/exit56.sh"; eval "$1"; fehler x "$2" ) > /dev/null 2>&1; ech
 [ "$(exit_rc 'true' 5)" = 5 ] && ok || rot "56: Exit 5 vor dem Start fremden Codes ist nicht 5"
 [ "$(exit_rc 'FREMD_GESTARTET=1' 5)" = 1 ] && ok || rot "56: Exit 5 nach dem Start fremden Codes ist nicht 1"
 [ "$(exit_rc 'FREMD_GESTARTET=1' 2)" = 2 ] && ok || rot "56: Exit 2 nach dem Start fremden Codes ist nicht 2"
-[ "$(exit_rc 'FREMD_GESTARTET=1' 4)" = 4 ] && ok || rot "56: Exit 4 nach dem Start fremden Codes ist nicht 4"
+[ "$(exit_rc 'FREMD_IM_NETZ=1' 4)" = 1 ] && ok || rot "56: Exit 4 nach dem Start fremden Codes im gemessenen Namensraum ist nicht 1 (#158 NA1)"
+[ "$(exit_rc 'FREMD_GESTARTET=1' 4)" = 4 ] && ok || rot "56: Exit 4 nach dem Start fremden Codes AUSSERHALB des gemessenen Namensraums (Gate 0, Bau) ist nicht 4 (#158 NA2)"
+[ "$(exit_rc 'true' 4)" = 4 ] && ok || rot "56: Exit 4 vor dem Start fremden Codes ist nicht 4"
 
 fall
 # 57 EINE Entscheidung je Commit (#149, NA2): Der Kodierungs-Kopf wird einmal
@@ -918,7 +920,372 @@ git reset -q --hard "$X57"
 pruefe_ab "57 UTF-8 mit Leerraum, Push" main "Commit [0-9a-f]+: Nachricht nicht prüfbar" "$S_EIGEN" -- origin main
 git reset -q --hard "$OHNE57"
 
-if [ "$PRUEF" -lt "$MINDEST" ]; then
+
+fall
+# 58 scripts/fremd-pruefen.sh (#158): Auszug, tar-Umgebung, git-Positivliste und
+#    die Zuordnung der Exit-Codes im Stapel. Ohne fremden PR und ohne die schweren
+#    Docker-Schritte: Das Skript läuft aus einem selbst gebauten Repo (erfundene
+#    Inhalte) bis zum fehlenden FREMD_PROBE_LAN — der Auszug (Abschnitt 0) und die
+#    Prüfung der Bau-Dateien liegen davor, ihr Ausgang ist je Fall Exit 2 oder, bei
+#    einem heilen Baum, die Zeile „ausgepackt“ samt Exit 2 für das fehlende Ziel.
+#    a) heiler Baum: ausgepackt (Kontrolle — sonst bewiese b) bis d) nichts)
+#    b) Dateiname mit 300 Zeichen: tar -x scheitert → Exit 2 „Auszug“, nicht 5
+#    c) Datei `Kollision` + Ordner `kollision/` (nur auf einem Dateisystem, das
+#       Groß/klein gleichsetzt — MSYS-tar ersetzt dort still, Exit 0): Exit 2
+#    d) Attrappe: ein tar, das nach dem Auspacken still eine Datei weglässt (auf
+#       jedem System, auch ohne Kollision): der Abgleich mit der Dateiliste → Exit 2
+#    e) TAR_OPTIONS aus der Umgebung des Aufrufers erreicht tar nicht (Marker)
+#    f) GIT_ATTR_NOSYSTEM=1 kommt über git_sauber bei git an (git-Attrappe, die
+#       ihre Umgebung schreibt)
+#    g) Exit-Zuordnung der Netzprobe (Attrappe von docker): eine abweichende
+#       Messung ist VOR dem Start fremden Codes 4, danach 1 (NA1: der Namensraum
+#       der db gehört dem fremden Code); ein Docker-Fehler der Probe 5, nach dem
+#       Start 1
+#    h) die Umgebung des Aufrufers erreicht docker nur über die Positivliste
+#    i) GREP_OPTIONS=-m0 schaltet die grep-Prüfungen des Auszugs nicht ab
+#    j) ein Eintrag „weder Datei noch Ordner“ im Auszug wird abgelehnt
+FP58="$W/fp58"
+neues_repo "$FP58"
+mkdir -p "$FP58/scripts" "$FP58/backend/app" "$FP58/backend/tests" "$FP58/web"
+cp "$FP" "$FP58/scripts/fremd-pruefen.sh"
+( cd "$FP58" && printf 'a\n' > backend/app/a.py && printf 't\n' > backend/tests/t.py && printf 'w\n' > web/w.txt \
+    && git add -A && git commit -q -m basis ) || rot "58: Vorbereitung scheiterte"
+G58=$(git -C "$FP58" rev-parse HEAD)
+B58=$(printf 'inhalt\n' | git -C "$FP58" hash-object -w --stdin)
+# mk58 <pfad …>: Commit über dem Basis-Commit mit zusätzlichen Pfaden (ohne
+# Arbeitsbaum — Namen, die das Dateisystem nicht anlegen kann, gehen so doch)
+mk58() {
+  (
+    GIT_INDEX_FILE="$W/idx58"; export GIT_INDEX_FILE; rm -f "$GIT_INDEX_FILE"
+    cd "$FP58" || exit 1
+    git read-tree "$G58" || exit 1
+    for p in "$@"; do git update-index --add --cacheinfo "100644,$B58,$p" || exit 1; done
+    git commit-tree "$(git write-tree)" -p "$G58" -m x
+  )
+}
+# lauf58 <sha> [VAR=wert …]: das Skript aus dem Probe-Repo, Ausgabe nach aus58.txt
+lauf58() {
+  c=$1; shift
+  ( cd "$FP58" && env -u FREMD_PROBE_LAN "$@" sh scripts/fremd-pruefen.sh gates "$c" ) > "$W/aus58.txt" 2>&1
+}
+lauf58 "$G58"; rc=$?
+{ [ "$rc" -eq 2 ] && grep -q 'ausgepackt' "$W/aus58.txt" && grep -q 'FREMD_PROBE_LAN' "$W/aus58.txt"; } && ok \
+  || { rot "58a heiler Baum: Exit $rc, nicht ausgepackt bis zum fehlenden FREMD_PROBE_LAN"; sed 's/^/    | /' "$W/aus58.txt" | head -8; }
+L58=$(printf 'n%.0s' $(seq 300))
+C58=$(mk58 "backend/app/$L58.py") || rot "58b: Vorbereitung scheiterte"
+lauf58 "$C58"; rc=$?
+{ [ "$rc" -eq 2 ] && grep -q 'Auszug des fremden Baums scheiterte' "$W/aus58.txt"; } && ok \
+  || { rot "58b Dateiname mit 300 Zeichen: Exit $rc statt 2 mit Auszugsfehler"; sed 's/^/    | /' "$W/aus58.txt" | cut -c1-160 | head -8; }
+if ! grep -q 'Infrastruktur' "$W/aus58.txt"; then ok; else rot "58b: als Infrastruktur beschriftet"; fi
+printf 'x\n' > "$W/CaseT58"
+# Unter Windows (MSYS/MinGW) setzt das Dateisystem Groß/klein gleich: Dort MUSS 58c
+# laufen — sonst wäre ein still übersprungener Fall unter Windows grün (NA1).
+CASE58=0
+case $(uname -s) in
+  MINGW*|MSYS*|CYGWIN*)
+    if [ -e "$W/caset58" ]; then CASE58=1; else rot "58c: unter Windows erwartet, dass das Dateisystem Groß/klein gleichsetzt — Fall 58c entfiele"; fi ;;
+  *) [ -e "$W/caset58" ] && CASE58=1 ;;
+esac
+if [ "$CASE58" = 1 ]; then
+  K58=$(mk58 backend/app/Kollision backend/app/kollision/inner.py) || rot "58c: Vorbereitung scheiterte"
+  lauf58 "$K58"; rc=$?
+  { [ "$rc" -eq 2 ] && grep -q 'weicht vom Commit ab' "$W/aus58.txt"; } && ok \
+    || { rot "58c Datei und Ordner nur in Groß-/Kleinschreibung verschieden: Exit $rc statt 2 (Abgleich)"; sed 's/^/    | /' "$W/aus58.txt" | head -8; }
+fi
+# d) Attrappe: tar lässt nach dem Auspacken still backend/app/a.py weg
+mkdir -p "$W/tar58"
+REALTAR=$(command -v tar)
+printf '#!/bin/sh\n"%s" "$@"; rc=$?\nprev=\nfor a in "$@"; do [ "$prev" = -C ] && rm -f "$a/backend/app/a.py"; prev=$a; done\nexit $rc\n' "$REALTAR" > "$W/tar58/tar"
+chmod +x "$W/tar58/tar"
+lauf58 "$G58" "PATH=$W/tar58:$PATH"; rc=$?
+{ [ "$rc" -eq 2 ] && grep -q 'weicht vom Commit ab' "$W/aus58.txt" && grep -q 'backend/app/a.py' "$W/aus58.txt"; } && ok \
+  || { rot "58d still fehlende Datei: Exit $rc statt 2 (Abgleich mit der Dateiliste)"; sed 's/^/    | /' "$W/aus58.txt" | head -8; }
+# e) TAR_OPTIONS: erst die Voraussetzung (nacktes tar führt den Befehl aus), dann das Skript
+printf '#!/bin/sh\necho gelaufen >> "%s/marker58"\n' "$W" > "$W/m58.sh"; chmod +x "$W/m58.sh"
+mkdir -p "$W/tarq58" && for i in 1 2 3; do printf 'x\n' > "$W/tarq58/d$i"; done
+( cd "$W/tarq58" && tar -cf ../q58.tar d1 d2 d3 )
+rm -f "$W/marker58"
+TAR_OPTIONS="--checkpoint=1 --checkpoint-action=exec=$W/m58.sh" tar -tf "$W/q58.tar" > /dev/null 2>&1
+[ -e "$W/marker58" ] && ok || rot "58e mit nacktem tar läuft TAR_OPTIONS nicht (Probe prüft nichts)"
+rm -f "$W/marker58"
+lauf58 "$G58" "TAR_OPTIONS=--checkpoint=1 --checkpoint-action=exec=$W/m58.sh"; rc=$?
+{ [ ! -e "$W/marker58" ] && [ "$rc" -eq 2 ] && grep -q 'ausgepackt' "$W/aus58.txt"; } && ok \
+  || { rot "58e TAR_OPTIONS erreichte tar (Marker: $([ -e "$W/marker58" ] && echo da || echo fehlt), Exit $rc)"; }
+# f) GIT_ATTR_NOSYSTEM kommt bei git an
+mkdir -p "$W/git58"
+REALGIT=$(command -v git)
+printf '#!/bin/sh\nenv > "%s/gitenv58.txt"\nexec "%s" "$@"\n' "$W" "$REALGIT" > "$W/git58/git"
+chmod +x "$W/git58/git"
+rm -f "$W/gitenv58.txt"
+( cd "$W/r56" && PATH="$W/git58:$PATH" && . "$W/sauber56.sh" && git_sauber --version > /dev/null 2>&1 )
+grep -qx 'GIT_ATTR_NOSYSTEM=1' "$W/gitenv58.txt" 2> /dev/null && ok || rot "58f GIT_ATTR_NOSYSTEM=1 kommt bei git nicht an (Attrappe schrieb: $(wc -l < "$W/gitenv58.txt" 2> /dev/null) Zeilen)"
+# g) Exit-Zuordnung der Netzprobe: Attrappe von docker, die Messung weicht ab
+sed -n '/^# PROBE-ANFANG/,/^# PROBE-ENDE/p' "$FP" > "$W/probe58.sh" 2> /dev/null
+[ -s "$W/probe58.sh" ] && ok || rot "58g: Block PROBE in $FP nicht gefunden"
+exit58() {  # $1 = Zustand vor dem Lauf, $2 = Exit des docker-Aufrufs (Attrappe)
+  (
+    . "$W/exit56.sh"
+    K=k58 LAUF=l58 ARBEIT="$W" PROBE=/probe.py PY=py58 ZIELE=erreichbar=127.0.0.1:8000 PROBE_N=0 DOCKER_RC=$2
+    maskiert() { cat "$1"; }
+    docker_da() { return 0; }
+    docker() { echo "FALSCH erreichbar=127.0.0.1:8000"; return "$DOCKER_RC"; }
+    . "$W/probe58.sh"
+    eval "$1"
+    probe "Attrappe" --network none
+  ) > /dev/null 2>&1
+  echo $?
+}
+[ "$(exit58 true 1)" = 4 ] && ok || rot "58g: abweichende Messung VOR dem Start fremden Codes ist nicht Exit 4"
+[ "$(exit58 'FREMD_IM_NETZ=1' 1)" = 1 ] && ok || rot "58g: abweichende Messung NACH dem Start fremden Codes im Namensraum ist nicht Exit 1 (#158 NA1: /etc/hosts im geteilten Namensraum)"
+[ "$(exit58 'FREMD_GESTARTET=1' 1)" = 4 ] && ok || rot "58g: abweichende Messung nach Gate 0/Bau (eigener Container, nicht im Namensraum) ist nicht Exit 4 (#158 NA2)"
+[ "$(exit58 true 125)" = 5 ] && ok || rot "58g: Docker-Fehler der Probe vor fremdem Code ist nicht Exit 5"
+[ "$(exit58 'FREMD_GESTARTET=1' 125)" = 1 ] && ok || rot "58g: Docker-Fehler der Probe nach fremdem Code ist nicht Exit 1"
+# Verdrahtung im Modus stapel: FREMD_GESTARTET steht VOR der Messung im Namensraum
+# des Stapels (sonst bliebe deren Abweichung Exit 4)
+A58=$(grep -n '^  FREMD_IM_NETZ=1 ' "$FP" | cut -d: -f1)
+B58n=$(grep -n 'probe "im Namensraum des Stapels"' "$FP" | cut -d: -f1)
+{ [ -n "$A58" ] && [ -n "$B58n" ] && [ "$A58" -lt "$B58n" ]; } && ok || rot "58g: Stapel: FREMD_IM_NETZ=1 steht nicht vor der Messung im Namensraum des Stapels"
+# Modus gates (NA2): die Messung im Namensraum der Test-DB steht VOR dem Setzen
+# von FREMD_IM_NETZ (dort ist eine Lücke ein Netzbefund, 4); gesetzt wird es vor dem
+# pytest-Lauf, und Gate 0 (eigener Container) steht davor
+C58n=$(grep -n 'probe "im Netz-Namensraum der Test-DB"' "$FP" | cut -d: -f1)
+D58n=$(grep -n '^FREMD_IM_NETZ=1 ' "$FP" | cut -d: -f1)
+E58n=$(grep -n 'docker run --rm --name "$K-c-pytest"' "$FP" | cut -d: -f1)
+{ [ -n "$C58n" ] && [ -n "$D58n" ] && [ -n "$E58n" ] && [ "$C58n" -lt "$D58n" ] && [ "$D58n" -lt "$E58n" ]; } && ok || rot "58g: gates: FREMD_IM_NETZ=1 steht nicht zwischen der DB-Messung und dem pytest-Lauf"
+# Z1: das erzeugte Test-Dockerfile (Backend-Tests) installiert nur Räder — ein
+# Quellpaket würde beim Bau Code ausführen (setup.py); nur die Sperrdatei mit
+# Prüfsummen, die .in-Dateien kommen nicht ins Abbild
+grep -- '-r /app/requirements-dev.txt' "$FP" | grep -q -- '--require-hashes --only-binary=:all: -r' && ok || rot "58z1: das Test-Dockerfile installiert requirements-dev.txt ohne --only-binary=:all:"
+grep -- 'COPY requirements-dev.txt' "$FP" | grep -q '\.in' && rot "58z1: eine .in-Datei kommt ins Test-Abbild" || ok
+
+# h) Umgebung (#158 NA1): Positivliste statt Negativliste. Eine docker-Attrappe
+#    schreibt ihre Umgebung; vergiftet wird mit GREP_OPTIONS, TAR_OPTIONS,
+#    DOCKER_HOST, DOCKER_CONTEXT, DOCKER_CONFIG und einer erfundenen Variable.
+#    Nichts davon darf ankommen, DOCKER_CONFIG zeigt auf einen anderen Ordner, und
+#    jede ankommende Variable steht auf der Liste.
+mkdir -p "$W/dock58" "$W/dockpoison58"
+REALDOCKER=$(command -v docker)
+printf '#!/bin/sh\nenv >> "%s/dockerenv58.txt"\nexec "%s" "$@"\n' "$W" "$REALDOCKER" > "$W/dock58/docker"
+chmod +x "$W/dock58/docker"
+rm -f "$W/dockerenv58.txt" "$W/marker58"
+lauf58 "$G58" "PATH=$W/dock58:$PATH" "GREP_OPTIONS=-m0" "TAR_OPTIONS=--checkpoint=1 --checkpoint-action=exec=$W/m58.sh" \
+  DOCKER_HOST=tcp://127.0.0.1:1 DOCKER_CONTEXT=x58 "DOCKER_CONFIG=$W/dockpoison58" ZZ_FREMD_58=1; rc=$?
+[ -s "$W/dockerenv58.txt" ] && ok || rot "58h: die docker-Attrappe lief nicht (Probe prüft nichts)"
+verbot=$(grep -E '^(GREP_OPTIONS|TAR_OPTIONS|DOCKER_HOST|DOCKER_CONTEXT|ZZ_FREMD_58)=' "$W/dockerenv58.txt" | cut -d= -f1 | sort -u | tr '\n' ' ')
+[ -z "$verbot" ] && ok || rot "58h: vergiftete Variablen erreichten docker: $verbot"
+grep -q 'dockpoison58' "$W/dockerenv58.txt" && rot "58h: DOCKER_CONFIG des Aufrufers erreichte docker" || ok
+grep -q '^DOCKER_CONFIG=' "$W/dockerenv58.txt" && ok || rot "58h: DOCKER_CONFIG fehlt (frischer Ordner erwartet)"
+fremd=$(cut -d= -f1 "$W/dockerenv58.txt" | sort -u | grep -viE '^(PATH|HOME|USERPROFILE|APPDATA|LOCALAPPDATA|ALLUSERSPROFILE|SYSTEMROOT|SYSTEMDRIVE|WINDIR|COMSPEC|TEMP|TMP|PROGRAMFILES|ProgramW6432|ProgramData|FREMD_PROBE_LAN|DOCKER_CONFIG|GIT_CONFIG_GLOBAL|GIT_CONFIG_NOSYSTEM|MSYS_NO_PATHCONV|PWD|OLDPWD|SHLVL|_|MSYSTEM)$' | tr '\n' ' ')
+[ -z "$fremd" ] && ok || rot "58h: Variablen außerhalb der Positivliste erreichten docker: $fremd"
+[ ! -e "$W/marker58" ] && [ "$rc" -eq 2 ] && ok || rot "58h: TAR_OPTIONS wirkte im vergifteten Lauf (Marker) oder Exit $rc statt 2"
+# i) GREP_OPTIONS=-m0 schaltet alle grep-Prüfungen still ab (Sonderzeichen,
+#    node_modules, .gitattributes, tar-Eintragsart): der Auszug galt als „geprüft“.
+#    Voraussetzung: nacktes grep reagiert (GNU grep ≥ 3.6 ignoriert die Variable —
+#    dort ist die Probe ehrlich nur die Kontrolle, dass der Lauf nicht falsch
+#    ablehnt).
+NM58=$(mk58 backend/app/node_modules/x.js) || rot "58i: Vorbereitung scheiterte"
+if [ -z "$(printf 'a\n' | GREP_OPTIONS=-m0 grep a 2> /dev/null)" ]; then ok; GREP_WIRKT=1; else GREP_WIRKT=0; ok; fi
+lauf58 "$NM58" "GREP_OPTIONS=-m0"; rc=$?
+{ [ "$rc" -eq 2 ] && grep -q 'node_modules' "$W/aus58.txt" && ! grep -q '✓ Auszug' "$W/aus58.txt"; } && ok \
+  || { rot "58i GREP_OPTIONS=-m0 (nacktes grep wirkt: $GREP_WIRKT): Auszug mit node_modules nicht abgelehnt, Exit $rc"; sed 's/^/    | /' "$W/aus58.txt" | head -6; }
+# j) Weder Datei noch Ordner im Auszug (ein Eintrag, den `find -type f` nicht
+#    zählt und `git ls-tree` nicht kennt): eine tar-Attrappe legt nach dem
+#    Auspacken eine FIFO bzw. einen Symlink an. Der Abgleich der Dateipfade
+#    allein sähe nichts — nur die Prüfung auf „weder Datei noch Ordner“ fängt es.
+mkdir -p "$W/tar58j"
+printf '#!/bin/sh\n"%s" "$@"; rc=$?\nprev=\nfor a in "$@"; do [ "$prev" = -C ] && { mkfifo "$a/backend/app/sonder" 2> /dev/null || ln -s a.py "$a/backend/app/sonder"; }; prev=$a; done\nexit $rc\n' "$REALTAR" > "$W/tar58j/tar"
+chmod +x "$W/tar58j/tar"
+lauf58 "$G58" "PATH=$W/tar58j:$PATH"; rc=$?
+{ [ "$rc" -eq 2 ] && grep -q 'Weder Datei noch Ordner' "$W/aus58.txt"; } && ok \
+  || { rot "58j Eintrag weder Datei noch Ordner im Auszug: Exit $rc statt 2"; sed 's/^/    | /' "$W/aus58.txt" | head -6; }
+
+# k) B1 (#158 NA2): Der Marker `--sauber` entscheidet nichts allein. Direkter Aufruf
+#    mit `--sauber` und vergifteter Umgebung → Exit 5 „Umgebung nicht sauber“, bevor
+#    ein Werkzeug läuft; die docker-Attrappe sieht DOCKER_HOST nie.
+lauf58s() {  # <sha> [VAR=wert …]: Aufruf DIREKT mit --sauber
+  c=$1; shift
+  ( cd "$FP58" && env -u FREMD_PROBE_LAN "$@" sh scripts/fremd-pruefen.sh --sauber gates "$c" ) > "$W/aus58.txt" 2>&1
+}
+rm -f "$W/dockerenv58.txt"
+lauf58s "$NM58" "PATH=$W/dock58:$PATH" GREP_OPTIONS=-m0 DOCKER_HOST=tcp://127.0.0.1:1 DOCKER_CONTEXT=x58; rc=$?
+{ [ "$rc" -eq 5 ] && grep -q 'Umgebung nicht sauber' "$W/aus58.txt" && ! grep -q '✓ Auszug' "$W/aus58.txt"; } && ok \
+  || { rot "58k --sauber mit GREP_OPTIONS und node_modules-Baum: Exit $rc statt 5 (Umgebung nicht sauber)"; sed 's/^/    | /' "$W/aus58.txt" | cut -c1-160 | head -4; }
+if [ -s "$W/dockerenv58.txt" ] && grep -qE '^(DOCKER_HOST|DOCKER_CONTEXT|GREP_OPTIONS)=' "$W/dockerenv58.txt"; then rot "58k --sauber: vergiftete Variablen erreichten docker"; else ok; fi
+# l) W1 (#158 NA2): Jeder Weg vor dem Trap endet mit einem Code der Tabelle (5), und
+#    was angelegt wurde, wird aufgeräumt. Attrappen: cygpath liefert 42; mktemp
+#    schreibt mit, welche Ordner es anlegte. (Ein scheiterndes `env` beim Neustart
+#    ist seit dem exec-Neustart eine Grenze wie PATH, Kopf von fremd-pruefen.sh.)
+mkdir -p "$W/cy58" "$W/mk58"
+printf '#!/bin/sh\nexit 42\n' > "$W/cy58/cygpath"; chmod +x "$W/cy58/cygpath"
+REALMKTEMP=$(command -v mktemp)
+printf '#!/bin/sh\nd=$("%s" "$@") || exit $?\necho "$d" >> "%s/mktemp58.txt"\necho "$d"\n' "$REALMKTEMP" "$W" > "$W/mk58/mktemp"; chmod +x "$W/mk58/mktemp"
+rm -f "$W/mktemp58.txt"
+lauf58 "$G58" "PATH=$W/mk58:$W/cy58:$PATH"; rc=$?
+{ [ "$rc" -eq 5 ] && grep -q 'cygpath scheiterte' "$W/aus58.txt"; } && ok || rot "58l cygpath liefert 42: Exit $rc statt 5"
+liegt=0; if [ -s "$W/mktemp58.txt" ]; then while read -r d; do [ -e "$d" ] && liegt=$((liegt + 1)); done < "$W/mktemp58.txt"; else liegt=-1; fi
+[ "$liegt" = 0 ] && ok || rot "58l: nach dem Abbruch liegen $liegt angelegte Ordner noch da (-1: mktemp-Attrappe lief nicht)"
+# m) Arbiter #158 NA2 (Codex): Eine geerbte Shell-Funktion `env` (Git Bash übernimmt
+#    exportierte Funktionen als BASH_FUNC_env%%) darf den Neustart nicht ersetzen —
+#    der Lauf endet wie 58a (Exit 2, ausgepackt), nicht mit Exit 0 ohne Prüfung.
+lauf58 "$G58" 'BASH_FUNC_env%%=() { return 0; }'; rc=$?
+{ [ "$rc" -eq 2 ] && grep -q 'ausgepackt' "$W/aus58.txt"; } && ok \
+  || { rot "58m geerbte Funktion env: Exit $rc statt 2 wie 58a"; sed 's/^/    | /' "$W/aus58.txt" | head -4; }
+#    Dasselbe für eine geerbte Funktion `[` (Codex, Arbiter-Runde): Die Weiche vor
+#    dem Neustart besteht nur aus `case` und `exec`, die keine Funktion verdeckt.
+lauf58 "$G58" 'BASH_FUNC_[%%=() { return 1; }'; rc=$?
+{ [ "$rc" -eq 2 ] && grep -q 'ausgepackt' "$W/aus58.txt"; } && ok \
+  || { rot "58m geerbte Funktion [: Exit $rc statt 2 wie 58a"; sed 's/^/    | /' "$W/aus58.txt" | head -4; }
+
+fall
+# 59 Der ganze Commit-Kopf wird gescannt (#158): Bisher las der Scan Nachricht
+#    und Patch. Ein Geheimnis in einer eingebetteten `mergetag`-Tag-Nachricht (sie
+#    entsteht beim Mergen eines signierten Tags; das Tag-Objekt selbst wird nie
+#    gepusht), im `author`-Namen oder in einer eigenen Kopfzeile blieb grün —
+#    `git fsck --strict` schweigt, `historie` endete mit 0. Jetzt kommt der rohe
+#    Kopf (samt Fortsetzungszeilen) als Pseudo-Datei „Commit-Kopf“ in den Scan.
+#    Kontrolle: derselbe Kopf OHNE Wert bleibt grün (sonst schlüge jeder Kopf an);
+#    der Hook-Weg (Push-Bereich) lehnt ab. Dazu (A2) der Text des Ablehnungsgrunds
+#    bei einem Kodierungs-Kopf, der als UTF-8 gilt, und bei fehlendem Kopf.
+# roh_kopf <repo-dir> <autorname> <extra-kopfzeilen (printf-Text, leer ok)>: ein Repo
+# mit Anfangs-Commit und darüber einem Roh-Commit mit dem gebauten Kopf
+roh_kopf() {
+  neues_repo "$1"
+  ( cd "$1" && git commit -q --allow-empty -m leer && {
+      printf 'tree %s\nparent %s\n' "$(git rev-parse 'HEAD^{tree}')" "$(git rev-parse HEAD)"
+      printf 'author %s <probe@example.invalid> 1700000000 +0000\n' "$2"
+      printf 'committer Probe <probe@example.invalid> 1700000000 +0000\n'
+      printf '%b' "$3"
+      printf '\nNachricht ohne Besonderheit\n'
+    } | git hash-object -t commit -w --literally --stdin > "$1/.git/x59.sha" && git reset -q --hard "$(cat "$1/.git/x59.sha")" ) \
+    || rot "59: Vorbereitung scheiterte ($1)"
+}
+TAGKOPF59() {  # <wert>: eingebettete Tag-Nachricht als mergetag
+  printf 'mergetag object %s\\n type commit\\n tag t59\\n tagger P <p@e.invalid> 1700000000 +0000\\n \\n Tag-Zugang: deploy_token = "%s"\\n' "$(printf '%040d' 1)" "$1"
+}
+roh_kopf "$W/h59a" Probe "$(TAGKOPF59 "$S_EIGEN")"
+historie_pruefe "59a mergetag, Historie" "$W/h59a" 1 "Datei \\(Commit-Kopf\\)"
+roh_kopf "$W/h59b" "Probe deploy_token = \"$S_EIGEN\"" ""
+historie_pruefe "59b author-Name, Historie" "$W/h59b" 1 "Datei \\(Commit-Kopf\\)"
+roh_kopf "$W/h59c" Probe "x-zugang: deploy_token = \"$S_EIGEN\"\\n"
+historie_pruefe "59c eigene Kopfzeile, Historie" "$W/h59c" 1 "Datei \\(Commit-Kopf\\)"
+roh_kopf "$W/h59d" Probe "$(TAGKOPF59 "kein-wert-hier")"
+historie_pruefe "59d mergetag ohne Wert (Kontrolle), Historie" "$W/h59d" 0 "ohne Fund"
+# Hook-Weg: ein Push mit einem Roh-Commit, dessen mergetag das Geheimnis trägt
+OHNE59=$(git rev-parse HEAD)
+X59=$({
+  printf 'tree %s\nparent %s\n' "$(git rev-parse 'HEAD^{tree}')" "$(git rev-parse HEAD)"
+  printf 'author Probe <probe@example.invalid> 1700000000 +0000\ncommitter Probe <probe@example.invalid> 1700000000 +0000\n'
+  printf '%b' "$(TAGKOPF59 "$S_EIGEN")"
+  printf '\nNachricht ohne Besonderheit\n'
+} | git hash-object -t commit -w --literally --stdin) || rot "59: Vorbereitung scheiterte (Push)"
+git reset -q --hard "$X59"
+pruefe_ab "59 mergetag, Push" main "Datei \\(Commit-Kopf\\)" "$S_EIGEN" -- origin main
+git reset -q --hard "$OHNE59"
+# A2: der Grund nennt den Kopf, wenn einer da ist
+printf 'Zugang: deploy_token = "%s"\n' "$S_EIGEN" | iconv -f UTF-8 -t IBM037 > "$W/n59.bin" 2> /dev/null && ok || rot "59: iconv kann IBM037 nicht (Probe prüft nichts)"
+repo_mit "$W/h59e" "UTF-8 " "$W/n59.bin"
+historie_pruefe "59e Kopf 'UTF-8 ' auf IBM037-Bytes, Historie" "$W/h59e" 2 "kein gültiges UTF-8, Kopf encoding \"UTF-8 \" gilt als UTF-8"
+if grep -q 'kein Kodierungs-Kopf' "$W/aus.txt"; then rot "59e: der Grund sagt noch „kein Kodierungs-Kopf“ trotz Kopf"; else ok; fi
+historie_pruefe "59f ohne Kopf, ungültiges UTF-8 (Text bleibt), Historie" "$W/h54c" 2 "kein gültiges UTF-8, kein Kodierungs-Kopf"
+
+fall
+# 60 Der Commit-Kopf folgt der Regel des Rumpfes: treu lesen oder ablehnen (#158 NA1).
+#    git kodiert beim Anzeigen den GANZEN Puffer um — `git log --format=%an` zeigt
+#    den Wert im Klartext, auch wenn der Kopf in den Bytes anders kodiert ist.
+#    a) UTF-7: author-Name mit Geheimnis, `encoding UTF-7` → Fund („Commit-Kopf,
+#       umgewandelt“). (Zeitzone -0100: ein `+0000` bräche UTF-7 — die Umwandlung
+#       scheiterte dann, und der Commit würde abgelehnt, siehe c)
+#    b) IBM037: eigene Kopfzeile mit Geheimnis in IBM037-Bytes, MIT `encoding
+#       IBM037` → Fund
+#    c) dieselbe Zeile OHNE `encoding`-Kopf: kein gültiges UTF-8 → abgelehnt
+#       (Exit 2, „Kopf nicht prüfbar“), nie grün
+#    d) Kodierung unbekannt (`X-UNKNOWN`) und UTF-7 mit `+0000`: abgelehnt
+#    e) Push-Weg (Hook): c) wird abgelehnt
+#    Kontrolle: derselbe Aufbau mit einem Wert-losen Kopf bleibt grün (UTF-7 und
+#    IBM037 mit `encoding`); ein Fund hat Vorrang vor der Ablehnung.
+# roh_kopf2 <repo-dir> <autor> <zusatz-bytes-datei|-> <encoding|-> <zeitzone>
+roh_kopf2() {
+  neues_repo "$1"
+  ( cd "$1" && git commit -q --allow-empty -m leer && {
+      printf 'tree %s\nparent %s\n' "$(git rev-parse 'HEAD^{tree}')" "$(git rev-parse HEAD)"
+      printf 'author %s <probe@example.invalid> 1700000000 %s\n' "$2" "$5"
+      printf 'committer Probe <probe@example.invalid> 1700000000 %s\n' "$5"
+      if [ "$3" != - ]; then cat "$3"; printf '\n'; fi
+      [ "$4" = - ] || printf 'encoding %s\n' "$4"
+      printf '\nNachricht ohne Besonderheit\n'
+    } | git hash-object -t commit -w --literally --stdin > "$1/.git/x60.sha" && git reset -q --hard "$(cat "$1/.git/x60.sha")" ) \
+    || rot "60: Vorbereitung scheiterte ($1)"
+}
+A60=$(printf 'Probe deploy_token = "%s"' "$S_EIGEN" | iconv -f UTF-8 -t UTF-7 2> /dev/null) && ok || rot "60: iconv kann UTF-7 nicht (Probe prüft nichts)"
+roh_kopf2 "$W/h60a" "$A60" - UTF-7 -0100
+historie_pruefe "60a UTF-7-author, Historie" "$W/h60a" 1 "Datei \\(Commit-Kopf, umgewandelt\\)"
+printf 'x-zugang: deploy_token = "%s"' "$S_EIGEN" | iconv -f UTF-8 -t IBM037 > "$W/z60.bin" 2> /dev/null && ok || rot "60: iconv kann IBM037 nicht (Probe prüft nichts)"
+roh_kopf2 "$W/h60b" Probe "$W/z60.bin" IBM037 +0000
+historie_pruefe "60b IBM037-Kopfzeile mit encoding, Historie" "$W/h60b" 1 "Datei \\(Commit-Kopf, umgewandelt\\)"
+roh_kopf2 "$W/h60c" Probe "$W/z60.bin" - +0000
+historie_pruefe "60c IBM037-Kopfzeile ohne encoding, Historie" "$W/h60c" 2 "Commit [0-9a-f]+: Kopf nicht prüfbar \\(kein gültiges UTF-8, kein Kodierungs-Kopf\\)"
+roh_kopf2 "$W/h60d" Probe - X-UNKNOWN +0000
+historie_pruefe "60d unbekannte Kodierung, Historie" "$W/h60d" 2 "Commit [0-9a-f]+: (Kopf|Nachricht) nicht prüfbar"
+roh_kopf2 "$W/h60d2" "$A60" - UTF-7 +0000
+historie_pruefe "60d2 UTF-7 mit +0000 (Umwandlung scheitert), Historie" "$W/h60d2" 2 "Commit [0-9a-f]+: Kopf nicht prüfbar \\(Kodierung 'UTF-7'"
+# Kontrolle: Wert-loser Kopf bleibt grün
+roh_kopf2 "$W/h60k1" "Probe harmlos" - UTF-7 -0100
+historie_pruefe "60k UTF-7 ohne Wert (Kontrolle), Historie" "$W/h60k1" 0 "ohne Fund"
+printf 'x-zugang: nichts = "harmlos"' | iconv -f UTF-8 -t IBM037 > "$W/k60.bin"
+roh_kopf2 "$W/h60k2" Probe "$W/k60.bin" IBM037 +0000
+historie_pruefe "60k IBM037 ohne Wert (Kontrolle), Historie" "$W/h60k2" 0 "ohne Fund"
+# Fund hat Vorrang vor der Ablehnung: Geheimnis im Rumpf UND ein nicht prüfbarer Kopf
+printf 'Zugang: deploy_token = "%s"\n' "$S_EIGEN" > "$W/n60.txt"
+neues_repo "$W/h60v"
+( cd "$W/h60v" && git commit -q --allow-empty -m leer && {
+    printf 'tree %s\nparent %s\n' "$(git rev-parse 'HEAD^{tree}')" "$(git rev-parse HEAD)"
+    printf 'author Probe <probe@example.invalid> 1700000000 +0000\ncommitter Probe <probe@example.invalid> 1700000000 +0000\n'
+    cat "$W/z60.bin"; printf '\n\n'; cat "$W/n60.txt"
+  } | git hash-object -t commit -w --literally --stdin > .git/x60.sha && git reset -q --hard "$(cat .git/x60.sha)" ) || rot "60v: Vorbereitung scheiterte"
+historie_pruefe "60v Fund vor Ablehnung, Historie" "$W/h60v" 1 "Datei \\(Commit-Nachricht\\)"
+# Push-Weg (Hook): ein Commit mit nicht prüfbarem Kopf wird abgelehnt
+OHNE60=$(git rev-parse HEAD)
+X60=$({
+  printf 'tree %s\nparent %s\n' "$(git rev-parse 'HEAD^{tree}')" "$(git rev-parse HEAD)"
+  printf 'author Probe <probe@example.invalid> 1700000000 +0000\ncommitter Probe <probe@example.invalid> 1700000000 +0000\n'
+  cat "$W/z60.bin"; printf '\n\nNachricht\n'
+} | git hash-object -t commit -w --literally --stdin) || rot "60: Vorbereitung scheiterte (Push)"
+git reset -q --hard "$X60"
+pruefe_ab "60 IBM037-Kopfzeile ohne encoding, Push" main "Commit [0-9a-f]+: Kopf nicht prüfbar" "$S_EIGEN" -- origin main
+git reset -q --hard "$OHNE60"
+
+fall
+# 61 Weitere Kopf-Fälle (#158 NA2): NUL im Kopf bei UTF-8, eine umgewandelte Fassung
+#    mit NUL, und je ein erfundener Wert im Kopf in gpgsig (Fortsetzungszeile),
+#    committer und einem echten Merge mit zwei parent → Fund.
+# roh_voll <repo-dir> <Kopf ab author als printf-%b-Text> [zweiter-parent]
+roh_voll() {
+  neues_repo "$1"
+  ( cd "$1" && git commit -q --allow-empty -m leer && P2="" \
+    && if [ -n "${3:-}" ]; then P2=$(git commit-tree "$(git rev-parse 'HEAD^{tree}')" -m zweiter) || exit 1; fi \
+    && {
+      printf 'tree %s\nparent %s\n' "$(git rev-parse 'HEAD^{tree}')" "$(git rev-parse HEAD)"
+      [ -z "$P2" ] || printf 'parent %s\n' "$P2"
+      printf '%b' "$2"
+      printf '\nNachricht ohne Besonderheit\n'
+    } | git hash-object -t commit -w --literally --stdin > "$1/.git/x61.sha" && git reset -q --hard "$(cat "$1/.git/x61.sha")" ) \
+    || rot "61: Vorbereitung scheiterte ($1)"
+}
+AUT61='author Probe <probe@example.invalid> 1700000000 +0000\ncommitter Probe <probe@example.invalid> 1700000000 +0000\n'
+roh_voll "$W/h61a" "${AUT61}x-zugang: a\\000b\\n"
+historie_pruefe "61a NUL im Kopf (UTF-8), Historie" "$W/h61a" 2 "Commit [0-9a-f]+: Kopf nicht prüfbar \\(enthält NUL"
+roh_voll "$W/h61b" "author Probe\\000x <probe@example.invalid> 1700000000 +0000\\ncommitter Probe <probe@example.invalid> 1700000000 +0000\\nencoding ISO-8859-1\\n"
+historie_pruefe "61b umgewandelte Fassung mit NUL, Historie" "$W/h61b" 2 "Commit [0-9a-f]+: Kopf nicht prüfbar \\(umgewandelte Fassung enthält NUL"
+roh_voll "$W/h61c" "${AUT61}gpgsig -----BEGIN PGP SIGNATURE-----\\n \\n x-zugang: deploy_token = \"$S_EIGEN\"\\n -----END PGP SIGNATURE-----\\n"
+historie_pruefe "61c Wert in gpgsig, Historie" "$W/h61c" 1 "Datei \\(Commit-Kopf\\)"
+roh_voll "$W/h61d" "author Probe <probe@example.invalid> 1700000000 +0000\\ncommitter Probe deploy_token = \"$S_EIGEN\" <probe@example.invalid> 1700000000 +0000\\n"
+historie_pruefe "61d Wert im committer, Historie" "$W/h61d" 1 "Datei \\(Commit-Kopf\\)"
+roh_voll "$W/h61e" "${AUT61}x-zugang: deploy_token = \"$S_EIGEN\"\\n" zweiter
+historie_pruefe "61e Merge mit zwei parent, Wert im Kopf, Historie" "$W/h61e" 1 "Datei \\(Commit-Kopf\\)"
+[ "$(git -C "$W/h61e" cat-file -p HEAD | grep -c '^parent ')" = 2 ] && ok || rot "61e: kein Merge mit zwei parent (Probe prüft nichts)"
+roh_voll "$W/h61k" "${AUT61}gpgsig -----BEGIN PGP SIGNATURE-----\\n \\n abcdef\\n -----END PGP SIGNATURE-----\\n" zweiter
+historie_pruefe "61k Merge und gpgsig ohne Wert (Kontrolle), Historie" "$W/h61k" 0 "ohne Fund"
+if [ "$PRUEF" -lt "$((MINDEST + CASE58))" ]; then
   echo "ROT: nur $PRUEF Prüfungen ausgeführt, mindestens $MINDEST verlangt"
   FEHL=$((FEHL + 1))
 fi

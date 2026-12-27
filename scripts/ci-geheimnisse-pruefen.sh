@@ -24,10 +24,12 @@
 #     Pins (Dependabot) trifft alle Jobs gleich und bleibt grün, ein
 #     abweichender Commit im Job fällt auf;
 #   - oberste Ebene nur name, permissions, concurrency, on, jobs (ein env: oder
-#     defaults: dort gälte für jeden Job);
+#     defaults: dort gälte für jeden Job), jeder dieser Schlüssel
+#     höchstens einmal (#158: ein zweiter Block gleichen Namens ersetzt nach
+#     YAML den ersten oder wird abgelehnt — beides ist nicht der geprüfte);
 #   - der `on`-Block als POSITIVLISTE (#149): genau `push:` (einmal, mit
 #     `branches: [main]` einmal und höchstens einem `paths-ignore:` mit den
-#     zwei heutigen Mustern) und `workflow_dispatch:` (einmal); jede andere
+#     zwei heutigen Mustern je genau einmal, #158) und `workflow_dispatch:` (einmal); jede andere
 #     Zeile — andere Trigger, andere Schlüssel, andere Schreibweisen — ist rot
 #     (ohne diese Trigger liefe der Job nie; Fremdprüfer #148);
 #   - Job-Schlüssel: jeder, der `geheimnisse` enthält oder mit ?, ! oder einem
@@ -40,7 +42,22 @@
 
 set -u
 
+# Zeichen, die YAML als Zeilenende liest, awk aber nicht (#158, NA1): ein einzelnes
+# CR (nicht vor LF), NEL (U+0085), LS (U+2028), PS (U+2029). Ein zweiter
+# permissions:- oder jobs:-Block hinter so einem Zeichen sähe awk als EINE Zeile,
+# PyYAML als zwei. Erlaubt sind nur Tab, LF und CRLF; jedes andere Steuerzeichen
+# (auch NUL, DEL) an jeder Stelle der Datei ist rot.
+zeichen_pruefen() {  # $1 = Datei; Exit 0 grün, 1 rot
+  tr -d '\000' < "$1" | cmp -s - "$1" || { echo "FEHLER: NUL in der Datei"; return 1; }
+  LC_ALL=C awk '
+    { l = $0; sub(/\r$/, "", l) }
+    l ~ /[\001-\010\013-\037\177]/ { print "FEHLER: Steuerzeichen in Zeile " NR " (nur Tab, LF und CRLF erlaubt)"; r = 1 }
+    index(l, "\302\205") || index(l, "\342\200\250") || index(l, "\342\200\251") { print "FEHLER: NEL, LS oder PS in Zeile " NR; r = 1 }
+    END { exit r }' "$1"
+}
+
 pruefen() {  # $1 = Datei; Exit 0 grün, 1 rot
+  zeichen_pruefen "$1" || return 1
   # -v, nicht als Zuweisung hinter dem Programm: Die gälte erst NACH BEGIN.
   awk -v FETCH="git fetch --no-tags \"https://github.com/\${GITHUB_REPOSITORY}.git\" '+refs/*:refs/remotes/alle/*'" \
       -v SCAN='sh scripts/geheimnis-scan.sh historie "$GITHUB_WORKSPACE"' '
@@ -61,7 +78,11 @@ pruefen() {  # $1 = Datei; Exit 0 grün, 1 rot
       e[++n] = "        run: " SCAN
     }
     # Kommentar am Zeilenende und Leerraum am Ende zählen nicht.
-    { z = $0; sub(/[ \t]+#.*$/, "", z); sub(/[ \t]+$/, "", z) }
+    # CRLF (#158 NA2): zeichen_pruefen lässt ein CR vor LF zu; ohne diese Zeile bliebe
+    # es am Zeilenende stehen (gawk unter Windows liest im Textmodus und entfernt es,
+    # gawk/mawk unter Linux nicht) und jede Zeile wäre „abweichend“.
+    { sub(/\r$/, "") }
+    { z = $0; sub(/[ \t]+#.*$/, "", z); sub(/[ \t]+$/, "", z); if ($0 ~ /^#/) z = "" }
     # Jede checkout-Zeile der Datei: derselbe Commit überall (ein Update der
     # Pins trifft alle Jobs gleich; ein abweichender Commit — etwa aus einem
     # Fork — fällt auf).
@@ -75,6 +96,11 @@ pruefen() {  # $1 = Datei; Exit 0 grün, 1 rot
     # für jeden Job); Trigger push auf main und workflow_dispatch verlangt.
     /^[^ \t#]/ {
       k = z; sub(/:.*/, "", k); oben = k; if (k == "on") onn++
+      # Jeder oberste Schlüssel höchstens einmal (#158): ob GitHub einen
+      # doppelten Schlüssel ablehnt oder den letzten nimmt, ist nicht
+      # entschieden; ein zweiter permissions:-, concurrency:- oder jobs:-Block
+      # bliebe sonst grün.
+      if (++oberste[k] == 2) { print "FEHLER: oberster Schlüssel " k " kommt mehrfach vor"; rot = 1 }
       if (k !~ /^(name|permissions|concurrency|on|jobs)$/) { print "FEHLER: oberste Ebene: Schlüssel " k " nicht erlaubt"; rot = 1 }
     }
     # Der `on`-Block als POSITIVLISTE (#149, NA1): Eine Negativliste („paths: ist
@@ -96,11 +122,13 @@ pruefen() {  # $1 = Datei; Exit 0 grün, 1 rot
         else if (z == "  workflow_dispatch:") dispn++
         else { print "FEHLER: Trigger nicht erlaubt: " z; rot = 1 }
       } else if (trig == "  push:" && z ~ /^    [^ \t]/) {
-        if (z == "    branches: [main]") brn++
-        else if (z == "    paths-ignore:") pin++
+        if (z == "    branches: [main]") { brn++; pkey = "b" }
+        else if (z == "    paths-ignore:") { pin++; pkey = "p" }
         else { print "FEHLER: Schlüssel unter push nicht erlaubt: " z; rot = 1 }
-      } else if (trig == "  push:" && pin && (z == "      - '"'"'*.md'"'"'" || z == "      - '"'"'.github/**/*.md'"'"'")) {
-        pmust++
+      } else if (trig == "  push:" && pkey == "p" && z == "      - '"'"'*.md'"'"'") {
+        pm1++
+      } else if (trig == "  push:" && pkey == "p" && z == "      - '"'"'.github/**/*.md'"'"'") {
+        pm2++
       } else { print "FEHLER: Zeile im on-Block nicht erlaubt: " z; rot = 1 }
     }
     oben == "on" && /^[^ \t#]/ && z != "on:" { print "FEHLER: on: mit Inhalt in derselben Zeile (Flow-Mapping): " z; rot = 1 }
@@ -125,6 +153,11 @@ pruefen() {  # $1 = Datei; Exit 0 grün, 1 rot
       if (jobs == 1 && i < n) { print "FEHLER: Job geheimnisse endet nach Zeile " i " von " n; rot = 1 }
       if (pushn != 1 || brn != 1) { print "FEHLER: Trigger push auf main fehlt oder kommt mehrfach vor (push " pushn + 0 "x, branches " brn + 0 "x)"; rot = 1 }
       if (pin > 1) { print "FEHLER: paths-ignore mehrfach unter push"; rot = 1 }
+      # Die zwei Muster stehen je genau einmal da, sobald es paths-ignore gibt
+      # (#158; der Zähler pmust war gezählt, aber nie ausgewertet): ohne Muster
+      # oder mit einem doppelten bei fehlendem zweiten ginge ein anderer Lauf
+      # durch.
+      if (pin == 1 && (pm1 != 1 || pm2 != 1)) { print "FEHLER: paths-ignore: die Muster *.md und .github/**/*.md müssen je genau einmal vorkommen (gefunden " pm1 + 0 " und " pm2 + 0 ")"; rot = 1 }
       if (onn != 1) { print "FEHLER: " onn + 0 " oberste on:-Blöcke (verlangt: genau einer)"; rot = 1 }
       if (dispn != 1) { print "FEHLER: Trigger workflow_dispatch fehlt oder kommt mehrfach vor"; rot = 1 }
       exit rot
@@ -188,6 +221,50 @@ if [ "${1:-}" = --selbstprobe ]; then
   verstuemmelt "pull_request-Trigger"      's/^  workflow_dispatch:/  pull_request:\n&/'
   verstuemmelt "zweiter oberster on-Block"  's/^jobs:/on:\n  workflow_dispatch:\n&/'
   verstuemmelt "Job-Schlüssel in Großschreibung" 's/^  web:/  Geheimnisse:\n    runs-on: ubuntu-latest\n&/'
+  # #158: jeder oberste Schlüssel höchstens einmal; paths-ignore mit je einem
+  # der beiden Muster
+  verstuemmelt "zweiter permissions-Block" 's/^jobs:/permissions:\n  contents: write\n&/'
+  verstuemmelt "zweiter concurrency-Block" 's/^jobs:/concurrency:\n  group: x\n&/'
+  verstuemmelt "zweiter name-Schlüssel"    's/^jobs:/name: zweiter\n&/'
+  verstuemmelt "zweiter jobs-Block"        's/^jobs:/jobs:\n  fremd:\n    runs-on: ubuntu-latest\n&/'
+  verstuemmelt "paths-ignore ohne Muster"  "/^      - '\\*\\.md'\$/d; /^      - '\\.github\\/\\*\\*\\/\\*\\.md'\$/d"
+  verstuemmelt "Muster doppelt, zweites fehlt" "s/^      - '\\.github\\/\\*\\*\\/\\*\\.md'\$/      - '*.md'/"
+  verstuemmelt "erstes Muster fehlt"       "/^      - '\\*\\.md'\$/d"
+  verstuemmelt "zweites Muster fehlt"      "/^      - '\\.github\\/\\*\\*\\/\\*\\.md'\$/d"
+  # #158 NA1: Zeichen, die YAML als Zeilenende liest, awk nicht (einzelnes CR,
+  # NEL, LS, PS, andere Steuerzeichen)
+  verstuemmelt "einzelnes CR, zweiter permissions-Block" 's/^jobs:/# x\rpermissions:\r  contents: write\n&/'
+  verstuemmelt "einzelnes CR, zweiter jobs-Block"       's/^jobs:/# x\rjobs:\r  fremd:\r    runs-on: ubuntu-latest\n&/'
+  verstuemmelt "NEL im Kommentar"          's/^jobs:/# a\xc2\x85b\n&/'
+  verstuemmelt "LS im Kommentar"           's/^jobs:/# a\xe2\x80\xa8b\n&/'
+  verstuemmelt "PS im Kommentar"           's/^jobs:/# a\xe2\x80\xa9b\n&/'
+  verstuemmelt "Tabulatorersatz VT"        's/^jobs:/# a\x0bb\n&/'
+  verstuemmelt "Seitenvorschub FF"         's/^jobs:/# a\x0cb\n&/'
+  verstuemmelt "DEL"                       's/^jobs:/# a\x7fb\n&/'
+  # #158 NA1: die Muster gehören zu paths-ignore (unmittelbar darunter) und
+  # stehen je genau einmal da (Obergrenze)
+  verstuemmelt "branches zwischen paths-ignore und den Mustern" '/^    branches: \[main\]$/d; s/^    paths-ignore:$/&\n    branches: [main]/'
+  verstuemmelt "erstes Muster dreifach"    "s/^      - '\*\.md'\$/&\n      - '*.md'/"
+  verstuemmelt "zweites Muster doppelt"    "s/^      - '\.github\/\*\*\/\*\.md'\$/&\n      - '.github\/**\/*.md'/"
+  # #158 NA2: NUL in der Datei ist rot (awk sieht NUL nicht; YAML lehnt es ab)
+  { cat "$CI"; printf '\000'; } > "$T/ci.yml"
+  if pruefen "$T/ci.yml" > /dev/null; then echo "Selbstprobe: NUL am Dateiende blieb grün"; exit 1; fi
+  n=$((n + 1))
+  { head -n 3 "$CI"; printf '#\000\n'; tail -n +4 "$CI"; } > "$T/ci.yml"
+  if pruefen "$T/ci.yml" > /dev/null; then echo "Selbstprobe: NUL mitten in der Datei blieb grün"; exit 1; fi
+  n=$((n + 1))
+  # Gegenprobe: dieselbe Datei mit CRLF-Zeilenenden ist gültig und bleibt grün (unter
+  # Linux wurde sie vor NA2 im Hauptparser rot: das CR blieb am Zeilenende stehen)
+  sed 's/$/\r/' "$CI" > "$T/ci.yml"
+  if cmp -s "$CI" "$T/ci.yml"; then echo "Selbstprobe: CRLF-Gegenprobe ändert nichts"; exit 1; fi
+  if ! pruefen "$T/ci.yml" > /dev/null; then echo "Selbstprobe: eine gültige CRLF-Fassung der Datei wurde rot"; exit 1; fi
+  n=$((n + 1))
+  # Gegenprobe: ein Kommentar in Spalte 1 mitten im on-Block ist gültiges YAML
+  # und darf nicht rot werden
+  sed -E 's/^    paths-ignore:$/# Kommentar in Spalte 1\n&/' "$CI" > "$T/ci.yml"
+  if cmp -s "$CI" "$T/ci.yml"; then echo "Selbstprobe: Gegenprobe Spalten-1-Kommentar ändert nichts"; exit 1; fi
+  if ! pruefen "$T/ci.yml" > /dev/null; then echo "Selbstprobe: Kommentar in Spalte 1 im on-Block wurde rot"; exit 1; fi
+  n=$((n + 1))
   echo "ci-geheimnisse-pruefen Selbstprobe grün: $n Verstümmelungen erkannt"
   exit 0
 fi
