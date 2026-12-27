@@ -99,7 +99,8 @@ jobs:
           python-version: "3.12"
       - name: App-Abhängigkeiten installieren
         working-directory: backend
-        run: pip install --only-binary=:all: --require-hashes -r requirements.txt
+        run: |
+          pip install --only-binary=:all: --require-hashes -r requirements.txt
       - name: Schemathesis in eigenem venv (keine Dep-Kollision mit der App)
         # Die App pinnt fastapi/pydantic/httpx hart (==) — Schemathesis 4.x
         # daneben zu installieren würde sie verbiegen. Eigenes venv, HTTP-Zugriff.
