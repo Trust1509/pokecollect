@@ -4,4 +4,4 @@
 #
 #   docker run --rm -v "$PWD":/w -w /w python:3.12-slim sh -c \
 #     'pip install -q pip-tools==7.7.0 && pip-compile --generate-hashes --allow-unsafe --strip-extras -q -o schemathesis.txt schemathesis.in'
-schemathesis>=4,<5
+schemathesis>=4.36.4,<5
