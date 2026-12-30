@@ -258,9 +258,17 @@ export const cardApi = {
     api.post(`/cards/meta/backfill-images?force=${force}`),
 };
 
+// Britische Preise von WhatTrack: nur Anzeige, siehe backend/app/services/whattrack.py
+export type UkPrices = {
+  status: "off" | "ok" | "invalid_key" | "limit_reached" | "unavailable";
+  stand: string | null;
+  preise: { ausfuehrung: string; wert_gbp: number; grundlage: "uk_sales" | "estimate" }[];
+};
+
 export const pricesApi = {
   refresh: () => api.post("/prices/refresh"),
   history: (id: number) => api.get(`/prices/history/${id}`),
+  uk: (id: number) => api.get<UkPrices>(`/prices/uk/${id}`),
 };
 
 export type PokemonSet = {
@@ -314,6 +322,8 @@ export type AppSettings = {
   openrouter_api_key_set: boolean;
   openrouter_api_key_masked: string;
   openrouter_model: string;
+  whattrack_api_key_set: boolean;
+  whattrack_api_key_masked: string;
   // Lokaler Katalog-Bildcache (#43): "urls" | "owned" | "all"
   catalog_image_cache_level: string;
 };
@@ -340,6 +350,7 @@ export type AppSettingsUpdate = Partial<{
   openai_model: string;
   openrouter_api_key: string;
   openrouter_model: string;
+  whattrack_api_key: string;
   // Lokaler Katalog-Bildcache (#43)
   catalog_image_cache_level: string;
 }>;

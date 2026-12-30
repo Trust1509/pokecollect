@@ -10,6 +10,7 @@ SECRET_KEYS = (
     "cardmarket_access_token",
     "cardmarket_access_secret",
     "gemini_api_key",
+    "whattrack_api_key",
 )
 
 

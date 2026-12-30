@@ -1,6 +1,6 @@
 from datetime import date, datetime
 from decimal import Decimal
-from typing import Optional
+from typing import Literal, Optional
 
 from pydantic import BaseModel, computed_field, field_validator
 
@@ -193,6 +193,19 @@ class PreisHistorieResponse(BaseModel):
     erfasst_am: datetime
 
     model_config = {"from_attributes": True}
+
+
+class UkPreis(BaseModel):
+    ausfuehrung: str                               # "Normal", "Holo", "Reverse Holo", "1st Edition"
+    wert_gbp: float
+    grundlage: Literal["uk_sales", "estimate"]     # Verkäufe in Großbritannien | Schätzung
+
+
+class UkPreiseResponse(BaseModel):
+    """Britische Preise von WhatTrack: nur Anzeige, nichts davon wird gespeichert."""
+    status: Literal["off", "ok", "invalid_key", "limit_reached", "unavailable"]
+    stand: Optional[str] = None
+    preise: list[UkPreis] = []
 
 
 class CardListResponse(BaseModel):

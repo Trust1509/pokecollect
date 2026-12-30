@@ -59,6 +59,7 @@ const EMPTY_SECRETS = {
   gemini_api_key: "",
   openai_api_key: "",
   openrouter_api_key: "",
+  whattrack_api_key: "",
 };
 type SecretKey = keyof typeof EMPTY_SECRETS;
 
@@ -403,6 +404,20 @@ export default function SettingsPage() {
           <Field label="Access Secret">
             <input type="password" value={secrets.cardmarket_access_secret} onChange={(e) => setSecret("cardmarket_access_secret", e.target.value)} placeholder={secretPlaceholder(s.cardmarket_access_secret_set, s.cardmarket_access_secret_masked)} className={INPUT} autoComplete="off" />
           </Field>
+          <p className="text-gray-400 text-xs font-medium pt-1">WhatTrack (GBP)</p>
+          <p className="text-gray-500 text-xs">
+            {t.settings_whattrack_hint}{" "}
+            <a href="https://whattrack.io/api/" target="_blank" rel="noreferrer" className="text-blue-400 hover:underline">whattrack.io/api</a>
+          </p>
+          <Field label="API Key">
+            <input type="password" value={secrets.whattrack_api_key} onChange={(e) => setSecret("whattrack_api_key", e.target.value)} placeholder={secretPlaceholder(s.whattrack_api_key_set, s.whattrack_api_key_masked)} className={INPUT} autoComplete="off" />
+          </Field>
+          {/* Ohne Key ist die Anzeige aus; ein leeres Feld heißt oben „behalten". */}
+          {s.whattrack_api_key_set && (
+            <button type="button" onClick={() => save({ whattrack_api_key: "" }, ["whattrack_api_key"])} disabled={saving} className="text-xs text-gray-500 hover:text-white underline disabled:opacity-50">
+              {t.settings_whattrack_remove}
+            </button>
+          )}
         </div>
         <div className="pt-1">
           <button

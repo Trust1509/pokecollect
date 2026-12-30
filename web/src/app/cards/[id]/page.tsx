@@ -8,6 +8,7 @@ import PriceChart from "@/components/PriceChart";
 import PhotoPanel from "@/components/carddetail/PhotoPanel";
 import EditForm from "@/components/carddetail/EditForm";
 import CollectionsPanel from "@/components/carddetail/CollectionsPanel";
+import UkPrices from "@/components/carddetail/UkPrices";
 import ImageLightbox from "@/components/ImageLightbox";
 import { cardImageSrc } from "@/lib/utils";
 import { cardNeighbors } from "@/lib/cardNav";
@@ -333,6 +334,8 @@ export default function CardDetailPage() {
         <h2 className="text-gray-300 font-medium mb-3">{t.detail_price_history}</h2>
         <PriceChart history={history as { erfasst_am: string; wert_eur: string | null; quelle?: string | null }[]} />
       </div>
+
+      <UkPrices cardId={card.id} version={card.aktualisiert_am} />
 
       {/* Pokédex-Ersetzungs-Dialog */}
       {showPokedexModal && conflictCard && (

@@ -28,6 +28,8 @@ DEFAULTS: dict[str, str] = {
     "openai_model": "gpt-4o-mini",
     "openrouter_api_key": "",
     "openrouter_model": "google/gemini-2.5-flash",
+    # Britische Preise von WhatTrack: leer = aus, es geht keine Anfrage raus.
+    "whattrack_api_key": "",
     # Lokaler Katalog-Bildcache (#43): "urls" (Default, kein Überraschungs-
     # Download) | "owned" (besessene + Wunschlisten-Karten) | "all" (ganzer
     # Katalog, ~3 GB Schätzung). Siehe services/catalog_images.py.
@@ -45,6 +47,7 @@ SECRET_KEYS: tuple[str, ...] = (
     "gemini_api_key",
     "openai_api_key",
     "openrouter_api_key",
+    "whattrack_api_key",
 )
 
 
@@ -77,6 +80,8 @@ class SettingsResponse(BaseModel):
     openrouter_api_key_set: bool
     openrouter_api_key_masked: str
     openrouter_model: str
+    whattrack_api_key_set: bool
+    whattrack_api_key_masked: str
     # Lokaler Katalog-Bildcache (#43) — kein Secret, GET maskiert nichts.
     catalog_image_cache_level: str
 
@@ -106,6 +111,7 @@ class SettingsUpdate(BaseModel):
     openai_model: Optional[str] = None
     openrouter_api_key: Optional[str] = None
     openrouter_model: Optional[str] = None
+    whattrack_api_key: Optional[str] = None
     # #43: nur die drei Stufen — Literal liefert 422 bei jedem anderen Wert,
     # ohne einen eigenen Validator (Muster: CollectionTyp/ScanMode).
     catalog_image_cache_level: Optional[Literal["urls", "owned", "all"]] = None
