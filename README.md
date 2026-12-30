@@ -39,6 +39,7 @@ A free, self-hosted Pokémon TCG collection tracker. Track your physical cards i
 - **TCGdex as the single data source** — card data, images (`high.webp`) and Cardmarket EUR prices, free and without an API key. Cardmarket OAuth remains an optional fallback.
 - **Daily cron jobs** — price refresh (hour configurable in settings) and catalog sync/enrichment.
 - **Price history** per card with chart.
+- **UK prices in pounds (optional)** — with your own free [WhatTrack](https://whattrack.io/api/) API key from the settings page, the card page also shows prices in the UK for English, Japanese and Chinese cards. Display only: nothing is stored, no value changes.
 
 ### UI
 - **Mobile-first + PWA** — bottom navigation, installable, offline read access via service worker (HTTPS required for install/camera).
